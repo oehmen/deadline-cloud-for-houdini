@@ -731,7 +731,9 @@ def _get_job_template(
         # here keyed by this ROP's path.
         husk_values: list[dict[str, Any]] = []
         for node in rop_steps:
+            export_started = time.monotonic()
             usd_path = _ods_export_render_usd(node["rop"])
+            export_seconds = time.monotonic() - export_started
             safe = re.sub(r"[^A-Za-z0-9_]", "_", node["name"])
             usd_param = "RenderUsdFile_{}".format(safe)
             outdir_param = "OutputDir_{}".format(safe)
@@ -749,6 +751,8 @@ def _get_job_template(
             )
             time_scale = _ods_usd_time_scale(usd_path)
             stage_metadata = _ods_usd_stage_metadata(usd_path)
+            _ods_check_export_frame_range(node, usd_path, stage_metadata)
+            print(_ods_export_cost_message(stage_metadata, export_seconds))
             dir_params, output_products = _ods_product_dir_params(outdir_param, products)
             for product_dir, param_name in dir_params.items():
                 parameter_definitions.append(
@@ -963,6 +967,7 @@ def _ods_export_render_usd(rop_path: str) -> str:
     savedir_enable = rop.parm("enableoutputprocessor_savetodirectory")
     husk_debug = rop.parm("husk_debug")
     rendercommand = rop.parm("rendercommand")
+    allframesatonce = rop.parm("allframesatonce")
     lopoutput_parm = lopoutput
 
     def _remember(parm):
@@ -1010,6 +1015,14 @@ def _ods_export_render_usd(rop_path: str) -> str:
         if husk_debug is not None:
             saved.append(_remember(husk_debug))
             husk_debug.set(0)
+        # "Render All Frames With a Single Process": with it off, the ROP exports and
+        # renders one frame at a time, so the blanked render command below fails after
+        # the FIRST frame and frames 2..N are never exported (every task would then
+        # render frame 1). With it on, the ROP writes the whole frame range into one
+        # USD file before it tries to launch the render command.
+        if allframesatonce is not None:
+            saved.append(_remember(allframesatonce))
+            allframesatonce.set(1)
         # Blank the husk render command so the render stage CANNOT launch husk. The
         # usdrender ROP still writes its thin, self-contained __render__.usd during the
         # export pre-pass (references on-share assets, ~KB, no in-memory anon layers);
@@ -1280,6 +1293,82 @@ def _ods_usd_stage_metadata(usd_path: str) -> dict[str, Any]:
             metadata["colorConfiguration"] = cfg
 
     return metadata
+
+
+def _ods_authored_time_range(stage_metadata: dict[str, Any]) -> Optional[tuple[float, float]]:
+    """Return the ``(start, end)`` time codes the export authored, or None.
+
+    Args:
+        stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
+
+    Returns:
+        The authored range, or None when the export authors no start or no end time code.
+    """
+    start = stage_metadata.get("startTimeCode")
+    end = stage_metadata.get("endTimeCode")
+    if start is None or end is None:
+        return None
+    return start, end
+
+
+def _ods_export_cost_message(stage_metadata: dict[str, Any], seconds: float) -> str:
+    """Describe the submit-time husk USD export for the submission log.
+
+    The export cooks every frame in one blocking ``render()`` call, so submit time grows
+    with the frame range and the cost of the LOP stage.
+
+    Args:
+        stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
+        seconds: Wall-clock duration of the export.
+
+    Returns:
+        A line such as ``ODS: exported frames 1001-1240 for husk in 42.3 s``. When the
+        export authored no frame range, the line says so instead of naming frames.
+    """
+    time_range = _ods_authored_time_range(stage_metadata)
+    if time_range is None:
+        return f"ODS: exported husk USD in {seconds:.1f} s (the export authored no frame range)"
+    start, end = time_range
+    return f"ODS: exported frames {start:g}-{end:g} for husk in {seconds:.1f} s"
+
+
+def _ods_check_export_frame_range(
+    node: Dict[str, Any], usd_path: str, stage_metadata: dict[str, Any]
+) -> None:
+    """Fail the submission when the exported render USD misses frames of the job.
+
+    The farm renders every task from the one exported ``__render__.usd``. If the export
+    holds fewer frames than the job (for example only the first frame), every task
+    renders the same frame and the job still succeeds. The same happens when the job's
+    frame range is wider than the render ROP's own range. The check uses the
+    ``startTimeCode``/``endTimeCode`` the export authored. An export that does not
+    author both is not checked, and a warning says so.
+
+    Args:
+        node: Step dict from ``_get_steps`` (``rop``, ``start``, ``end``).
+        usd_path: Path of the exported render USD, for the error message.
+        stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
+
+    Raises:
+        NonValidInputError: The export's time code range does not cover the job's frames.
+    """
+    job_start, job_end = sorted((float(node["start"]), float(node["end"])))
+    time_range = _ods_authored_time_range(stage_metadata)
+    if time_range is None:
+        print(
+            f"ODS: warning: the USD exported from {node['rop']} authors no frame range, so "
+            f"it was not checked against the job's frames {job_start:g}-{job_end:g}."
+        )
+        return
+    start, end = time_range
+    if start <= job_start and end >= job_end:
+        return
+    raise NonValidInputError(
+        f"husk render path: the USD exported from {node['rop']} holds frames "
+        f"{start:g}-{end:g}, but the job renders frames {job_start:g}-{job_end:g}. "
+        "Tasks outside that range would render the wrong frame. Make the render ROP's "
+        f"frame range cover the job's frames. Export: {usd_path}"
+    )
 
 
 def _ods_usda_string(value: str) -> str:
