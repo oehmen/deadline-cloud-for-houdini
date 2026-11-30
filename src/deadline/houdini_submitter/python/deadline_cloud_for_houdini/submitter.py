@@ -752,7 +752,7 @@ def _get_job_template(
             time_scale = _ods_usd_time_scale(usd_path)
             stage_metadata = _ods_usd_stage_metadata(usd_path)
             _ods_check_export_frame_range(node, usd_path, stage_metadata)
-            print(_ods_export_cost_message(node, stage_metadata, export_seconds))
+            print(_ods_export_cost_message(stage_metadata, export_seconds))
             dir_params, output_products = _ods_product_dir_params(outdir_param, products)
             for product_dir, param_name in dir_params.items():
                 parameter_definitions.append(
@@ -1295,27 +1295,40 @@ def _ods_usd_stage_metadata(usd_path: str) -> dict[str, Any]:
     return metadata
 
 
-def _ods_export_cost_message(
-    node: Dict[str, Any], stage_metadata: dict[str, Any], seconds: float
-) -> str:
-    """Describe the submit-time husk USD export for the submission log.
-
-    The export cooks every frame in one blocking ``render()`` call, so submit time grows
-    with the frame range and the cost of the LOP stage. The range is the one the export
-    authored, or the job's range when the export authored none.
+def _ods_authored_time_range(stage_metadata: dict[str, Any]) -> Optional[tuple[float, float]]:
+    """Return the ``(start, end)`` time codes the export authored, or None.
 
     Args:
-        node: Step dict from ``_get_steps`` (``rop``, ``start``, ``end``).
         stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
-        seconds: Wall-clock duration of the export.
 
     Returns:
-        A line such as ``ODS: exported frames 1001-1240 for husk in 42.3 s``.
+        The authored range, or None when the export authors no start or no end time code.
     """
     start = stage_metadata.get("startTimeCode")
     end = stage_metadata.get("endTimeCode")
     if start is None or end is None:
-        start, end = sorted((float(node["start"]), float(node["end"])))
+        return None
+    return start, end
+
+
+def _ods_export_cost_message(stage_metadata: dict[str, Any], seconds: float) -> str:
+    """Describe the submit-time husk USD export for the submission log.
+
+    The export cooks every frame in one blocking ``render()`` call, so submit time grows
+    with the frame range and the cost of the LOP stage.
+
+    Args:
+        stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
+        seconds: Wall-clock duration of the export.
+
+    Returns:
+        A line such as ``ODS: exported frames 1001-1240 for husk in 42.3 s``. When the
+        export authored no frame range, the line says so instead of naming frames.
+    """
+    time_range = _ods_authored_time_range(stage_metadata)
+    if time_range is None:
+        return f"ODS: exported husk USD in {seconds:.1f} s (the export authored no frame range)"
+    start, end = time_range
     return f"ODS: exported frames {start:g}-{end:g} for husk in {seconds:.1f} s"
 
 
@@ -1328,8 +1341,8 @@ def _ods_check_export_frame_range(
     holds fewer frames than the job (for example only the first frame), every task
     renders the same frame and the job still succeeds. The same happens when the job's
     frame range is wider than the render ROP's own range. The check uses the
-    ``startTimeCode``/``endTimeCode`` the export authored; an export that does not
-    author both is not checked.
+    ``startTimeCode``/``endTimeCode`` the export authored. An export that does not
+    author both is not checked, and a warning says so.
 
     Args:
         node: Step dict from ``_get_steps`` (``rop``, ``start``, ``end``).
@@ -1339,11 +1352,15 @@ def _ods_check_export_frame_range(
     Raises:
         NonValidInputError: The export's time code range does not cover the job's frames.
     """
-    start = stage_metadata.get("startTimeCode")
-    end = stage_metadata.get("endTimeCode")
-    if start is None or end is None:
-        return
     job_start, job_end = sorted((float(node["start"]), float(node["end"])))
+    time_range = _ods_authored_time_range(stage_metadata)
+    if time_range is None:
+        print(
+            f"ODS: warning: the USD exported from {node['rop']} authors no frame range, so "
+            f"it was not checked against the job's frames {job_start:g}-{job_end:g}."
+        )
+        return
+    start, end = time_range
     if start <= job_start and end >= job_end:
         return
     raise NonValidInputError(

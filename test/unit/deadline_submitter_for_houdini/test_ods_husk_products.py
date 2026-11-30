@@ -18,8 +18,8 @@ from deadline.houdini_submitter.python.deadline_cloud_for_houdini.submitter impo
     _ODS_HUSK_RUN_SCRIPT,
     _ODS_USD_REMAP_PY,
     _get_job_template,
-    _ods_check_unique_param_names,
     _ods_check_export_frame_range,
+    _ods_check_unique_param_names,
     _ods_export_cost_message,
     _ods_export_render_usd,
     _ods_get_husk_step_template,
@@ -940,7 +940,7 @@ def _mock_dc_rop():
     return rop
 
 
-def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata():
+def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata(capsys):
     dc_rop = _mock_dc_rop()
     step_node = {
         "rop": "/stage/beauty",
@@ -980,6 +980,7 @@ def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata
         template = _get_job_template(dc_rop)
 
     export_mock.assert_called_once_with("/stage/beauty")
+    assert "ODS: exported frames 1001-1004 for husk in " in capsys.readouterr().out
     products_mock.assert_called_once_with(
         "A:/shot/_ods_husk_export/r.usd", "/Render/rendersettings"
     )
@@ -1144,11 +1145,36 @@ def test_get_job_template_husk_fails_when_export_holds_only_the_first_frame():
 @pytest.mark.parametrize(
     ("meta", "expected"),
     [
-        ({"startTimeCode": 1001.0, "endTimeCode": 1240.0}, "frames 1001-1240"),
-        ({}, "frames 1-5"),
+        (
+            {"startTimeCode": 1001.0, "endTimeCode": 1240.0},
+            "ODS: exported frames 1001-1240 for husk in 42.3 s",
+        ),
+        ({}, "ODS: exported husk USD in 42.3 s (the export authored no frame range)"),
+        (
+            {"startTimeCode": 1001.0},
+            "ODS: exported husk USD in 42.3 s (the export authored no frame range)",
+        ),
     ],
 )
 def test_export_cost_message_reports_range_and_duration(meta, expected):
-    node = {"rop": "/stage/beauty", "start": 1, "end": 5}
-    message = _ods_export_cost_message(node, meta, 42.34)
-    assert message == f"ODS: exported {expected} for husk in 42.3 s"
+    assert _ods_export_cost_message(meta, 42.34) == expected
+
+
+def test_check_export_frame_range_warns_when_the_export_authors_no_range(capsys):
+    node = {"rop": "/stage/beauty", "start": 1001, "end": 1004}
+
+    _ods_check_export_frame_range(node, "A:/shot/r.usd", {})
+
+    out = capsys.readouterr().out
+    assert "/stage/beauty authors no frame range" in out
+    assert "1001-1004" in out
+
+
+def test_check_export_frame_range_is_silent_when_the_range_covers_the_job(capsys):
+    node = {"rop": "/stage/beauty", "start": 1001, "end": 1004}
+
+    _ods_check_export_frame_range(
+        node, "A:/shot/r.usd", {"startTimeCode": 1001.0, "endTimeCode": 1004.0}
+    )
+
+    assert capsys.readouterr().out == ""
