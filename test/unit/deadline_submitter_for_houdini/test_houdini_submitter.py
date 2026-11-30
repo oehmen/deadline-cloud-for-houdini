@@ -13,6 +13,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+import yaml
 
 from deadline.client.job_bundle.submission import AssetReferences
 
@@ -413,3 +414,127 @@ def test_missing_rop_raises_runtimeerror():
     api = submitter.HoudiniSubmitter()  # no path -> _get_rop_node returns None
     with pytest.raises(RuntimeError, match="Cannot find ROP node"):
         api.get_job_template(submitter.HoudiniSubmitterSettings())
+
+
+@pytest.mark.parametrize("source", ["unset", "builtin", "file"])
+def test_create_job_bundle_uses_session_ocio(source, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    config = tmp_path / "config.ocio"
+    config.touch()
+    luts = tmp_path / "relative luts"
+    luts.mkdir()
+    if source == "file":
+        value = str(config)
+        monkeypatch.setitem(
+            sys.modules,
+            "PyOpenColorIO",
+            SimpleNamespace(
+                Config=SimpleNamespace(
+                    CreateFromFile=mock.Mock(
+                        return_value=SimpleNamespace(
+                            getSearchPaths=lambda: ["relative luts", "missing luts"]
+                        )
+                    )
+                )
+            ),
+        )
+    elif source == "builtin":
+        value = "ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4"
+    else:
+        value = ""
+
+    if value:
+        monkeypatch.setenv("OCIO", value)
+    else:
+        monkeypatch.delenv("OCIO", raising=False)
+
+    adaptor_environment = {"name": "Adaptor", "variables": {"Other": "value"}}
+    template = {"jobEnvironments": [adaptor_environment], "parameterDefinitions": []}
+    references = AssetReferences(input_filenames={"scene.hip"}, referenced_paths={"manual"})
+    rop = _make_rop()
+    with (
+        mock.patch.object(submitter, "hou") as hou_mock,
+        mock.patch.object(submitter, "_get_hip_file", return_value="scene.hip"),
+        mock.patch.object(submitter, "_get_job_template", return_value=template),
+        mock.patch.object(submitter, "get_queue_parameter_values_as_openjd", return_value=[]),
+        mock.patch.object(submitter, "_ods_use_husk", return_value=False),
+    ):
+        hou_mock.node.return_value = rop
+        hou_mock.hipFile.basename.return_value = "scene.hip"
+        hou_mock.playbar.frameRange.return_value = (1, 100)
+        warnings = submitter._create_job_bundle(rop, str(tmp_path), references)
+
+    template = yaml.safe_load((tmp_path / "template.yaml").read_text(encoding="utf8"))
+    params = yaml.safe_load((tmp_path / "parameter_values.yaml").read_text(encoding="utf8"))
+    assets = yaml.safe_load((tmp_path / "asset_references.yaml").read_text(encoding="utf8"))
+    written_refs = AssetReferences.from_dict(assets)
+    envs = template["jobEnvironments"]
+    values = {param["name"]: param["value"] for param in params["parameterValues"]}
+    definitions = template["parameterDefinitions"]
+    if source == "file":
+        assert warnings == [f"OCIO search directory does not exist: {tmp_path / 'missing luts'}"]
+        assert envs[0]["variables"]["OCIO"] == "{{Param.OCIOConfigFile}}"
+        assert definitions == [
+            {
+                "name": "OCIOConfigFile",
+                "type": "PATH",
+                "objectType": "FILE",
+                "dataFlow": "IN",
+                "default": "",
+                "userInterface": {"control": "HIDDEN"},
+            }
+        ]
+        assert values["OCIOConfigFile"] == str(config)
+        assert written_refs.input_filenames == {"scene.hip", str(config)}
+        assert written_refs.input_directories == {str(luts)}
+    else:
+        assert warnings == []
+        assert "OCIOConfigFile" not in values
+        assert definitions == []
+        assert written_refs.to_dict() == references.to_dict()
+        if source == "builtin":
+            assert envs[0]["variables"]["OCIO"] == value
+        else:
+            assert envs == [adaptor_environment]
+    assert envs[-1] == adaptor_environment
+    assert written_refs.referenced_paths == {"manual"}
+    assert references.input_filenames == {"scene.hip"}
+
+
+def test_ocio_only_attaches_existing_portable_search_directories(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    import sys
+
+    from deadline.houdini_submitter.python.deadline_cloud_for_houdini._ocio import (
+        with_ocio_assets,
+    )
+
+    config_dir = tmp_path / "pipeline"
+    config_dir.mkdir()
+    config = config_dir / "config.ocio"
+    config.touch()
+    sibling = tmp_path / "shared luts"
+    sibling.mkdir()
+    search_paths = ["../shared luts", "missing", "P:/pipeline/luts", "${LUT_ROOT}", ".", ".."]
+    monkeypatch.setitem(
+        sys.modules,
+        "PyOpenColorIO",
+        SimpleNamespace(
+            Config=SimpleNamespace(
+                CreateFromFile=mock.Mock(
+                    return_value=SimpleNamespace(getSearchPaths=lambda: search_paths)
+                )
+            )
+        ),
+    )
+
+    refs = with_ocio_assets(AssetReferences(), str(config))
+
+    assert refs.input_filenames == {str(config)}
+    assert refs.input_directories == {str(sibling)}
+    assert "search directory does not exist" in caplog.text
+    assert "P:/pipeline/luts" in caplog.text
+    assert "${LUT_ROOT}" in caplog.text
+    assert "includes the directory containing the config" in caplog.text
