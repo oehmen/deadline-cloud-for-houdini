@@ -731,7 +731,9 @@ def _get_job_template(
         # here keyed by this ROP's path.
         husk_values: list[dict[str, Any]] = []
         for node in rop_steps:
+            export_started = time.monotonic()
             usd_path = _ods_export_render_usd(node["rop"])
+            export_seconds = time.monotonic() - export_started
             safe = re.sub(r"[^A-Za-z0-9_]", "_", node["name"])
             usd_param = "RenderUsdFile_{}".format(safe)
             outdir_param = "OutputDir_{}".format(safe)
@@ -750,6 +752,7 @@ def _get_job_template(
             time_scale = _ods_usd_time_scale(usd_path)
             stage_metadata = _ods_usd_stage_metadata(usd_path)
             _ods_check_export_frame_range(node, usd_path, stage_metadata)
+            print(_ods_export_cost_message(node, stage_metadata, export_seconds))
             dir_params, output_products = _ods_product_dir_params(outdir_param, products)
             for product_dir, param_name in dir_params.items():
                 parameter_definitions.append(
@@ -1290,6 +1293,30 @@ def _ods_usd_stage_metadata(usd_path: str) -> dict[str, Any]:
             metadata["colorConfiguration"] = cfg
 
     return metadata
+
+
+def _ods_export_cost_message(
+    node: Dict[str, Any], stage_metadata: dict[str, Any], seconds: float
+) -> str:
+    """Describe the submit-time husk USD export for the submission log.
+
+    The export cooks every frame in one blocking ``render()`` call, so submit time grows
+    with the frame range and the cost of the LOP stage. The range is the one the export
+    authored, or the job's range when the export authored none.
+
+    Args:
+        node: Step dict from ``_get_steps`` (``rop``, ``start``, ``end``).
+        stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
+        seconds: Wall-clock duration of the export.
+
+    Returns:
+        A line such as ``ODS: exported frames 1001-1240 for husk in 42.3 s``.
+    """
+    start = stage_metadata.get("startTimeCode")
+    end = stage_metadata.get("endTimeCode")
+    if start is None or end is None:
+        start, end = sorted((float(node["start"]), float(node["end"])))
+    return f"ODS: exported frames {start:g}-{end:g} for husk in {seconds:.1f} s"
 
 
 def _ods_check_export_frame_range(

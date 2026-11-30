@@ -20,6 +20,7 @@ from deadline.houdini_submitter.python.deadline_cloud_for_houdini.submitter impo
     _get_job_template,
     _ods_check_unique_param_names,
     _ods_check_export_frame_range,
+    _ods_export_cost_message,
     _ods_export_render_usd,
     _ods_get_husk_step_template,
     _ods_product_dir_params,
@@ -1138,3 +1139,16 @@ def test_get_job_template_husk_fails_when_export_holds_only_the_first_frame():
             NonValidInputError, match="holds frames 1-1, but the job renders frames 1-5"
         ):
             _get_job_template(dc_rop)
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected"),
+    [
+        ({"startTimeCode": 1001.0, "endTimeCode": 1240.0}, "frames 1001-1240"),
+        ({}, "frames 1-5"),
+    ],
+)
+def test_export_cost_message_reports_range_and_duration(meta, expected):
+    node = {"rop": "/stage/beauty", "start": 1, "end": 5}
+    message = _ods_export_cost_message(node, meta, 42.34)
+    assert message == f"ODS: exported {expected} for husk in 42.3 s"
