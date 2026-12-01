@@ -240,10 +240,20 @@ class SubmitterPanel(QWidget):
         ]
         parm = node.parm(parm_name)
         try:
-            parm.set(float(edit.text()))
+            value = float(edit.text())
         except ValueError:
-            # Reject non-numeric input by restoring the parm's current value.
+            # Reject non-numeric input without disturbing existing expressions/keyframes.
             edit.setText(self._format_frame_value(parm.eval()))
+            return
+
+        # ROP frame parms default to expression keyframes ($FSTART/$FEND).
+        # hou.Parm.set() silently leaves expressions intact unless cleared first.
+        try:
+            parm.deleteAllKeyframes()
+            parm.set(value)
+        except Exception:
+            pass
+        edit.setText(self._format_frame_value(parm.eval()))
 
     def _on_take_changed(self, index: int):
         node = self._current_node()
