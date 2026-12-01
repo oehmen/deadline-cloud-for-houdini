@@ -89,10 +89,11 @@ class HoudiniSubmitterSettings(BaseSubmitterSettings):
     those values rather than silently re-reading the node.
 
     Note: the *frame range* is intentionally not a settings-driven input. A
-    Houdini job's step graph comes from the live ROP network. Hython also
-    takes its frames from the network plan, while husk takes its frames from
-    each USD Render ROP. A single ``frame_list`` string cannot represent that
-    graph, so ``get_settings`` populates it for information only.
+    Houdini job's per-step frames/dependencies are derived from the live ROP
+    network via ``hscript render`` (see ``_get_rop_steps``); a single
+    ``frame_list`` string cannot represent that graph, so ``get_settings``
+    populates ``frame_list`` for information only and the builders take frames
+    from the ROP.
     """
 
     rop_node_path: str = ""
@@ -417,19 +418,19 @@ def _get_wedge_render_node(node: hou.Node):
     return rendernode
 
 
-def _get_steps(node: hou.Node, separate_steps: int, *, include_frame_range: bool = True):
+def _get_steps(node: hou.Node, separate_steps: int):
     """Convert a network of ROP nodes into a list of steps
 
     Return a list of wedged steps if all the inputs terminate in a valid wedge
     node.
     """
-    wedged_steps = _get_wedge_steps(node, include_frame_range=include_frame_range)
+    wedged_steps = _get_wedge_steps(node)
     if wedged_steps is not None:
         # valid wedged network detected
         rop_steps = wedged_steps
     else:
         # standard network
-        rop_steps = _get_rop_steps(node, include_frame_range=include_frame_range)
+        rop_steps = _get_rop_steps(node)
 
     if not separate_steps:
         # render the node connected to the deadline cloud node
@@ -450,7 +451,7 @@ def _get_steps(node: hou.Node, separate_steps: int, *, include_frame_range: bool
     return rop_steps
 
 
-def _get_wedge_steps(rop: hou.Node, *, include_frame_range: bool = True):
+def _get_wedge_steps(rop: hou.Node):
     """Convert ancestors of a wedge node into a list of wedged steps"""
     wedge_nodes = []
     # all inputs nodes must be wedge type
@@ -475,7 +476,7 @@ def _get_wedge_steps(rop: hou.Node, *, include_frame_range: bool = True):
         allwedge, stashedparms, errormsg = hm.getwedges(wedge_node)
         rop_node = _get_wedge_render_node(wedge_node)
         # get all the steps driven by the wedge
-        rop_steps = _get_rop_steps(rop_node, include_frame_range=include_frame_range)
+        rop_steps = _get_rop_steps(rop_node)
         # wedge each list of steps with prefix-wedgenum
         wedgenum = 0
         for _ in allwedge:
@@ -498,50 +499,7 @@ def _get_wedge_steps(rop: hou.Node, *, include_frame_range: bool = True):
     return wedged_steps
 
 
-def _ods_husk_graph_bounds(rop: hou.Node) -> Optional[tuple[int, int]]:
-    """Find a planning window that includes connected strict ROP ranges.
-
-    Args:
-        rop: Root of the render graph to inspect.
-
-    Returns:
-        Bounds for the HScript graph query, or None if no strict ranges are set.
-    """
-    pending = [rop]
-    visited: set[str] = set()
-    bounds: list[float] = []
-    while pending:
-        root = pending.pop()
-        if root.path() in visited:
-            continue
-        for node in (
-            root,
-            *root.inputAncestors(include_ref_inputs=False, follow_subnets=True),
-        ):
-            path = node.path()
-            if path in visited:
-                continue
-            visited.add(path)
-
-            # Fetch links cross ROP networks and are not ordinary input wires.
-            target = _follow_fetch_nodes(node)
-            if target != node:
-                pending.append(target)
-            if not isinstance(node, hou.RopNode):
-                continue
-            mode = node.parm("trange")
-            frames = node.parmTuple("f")
-            if mode is not None and mode.evalAsString() == "on" and frames is not None:
-                start, end = frames.eval()[:2]
-                if math.isfinite(start) and math.isfinite(end):
-                    bounds.extend((start, end))
-
-    if bounds:
-        return math.floor(min(bounds)), math.ceil(max(bounds))
-    return None
-
-
-def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
+def _get_rop_steps(rop: hou.Node):
     """
     Parse hscript render command output to steps
     https://www.sidefx.com/docs/houdini/commands/render.html
@@ -551,15 +509,8 @@ def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
     <<id>> [ <<dependencies>> ] <<node>> ( <<frames>> )
     ```
     """
-    cmd = "render -p -c -F"
-    if not include_frame_range:
-        # Houdini omits strict ROPs outside the requested window entirely.
-        # Expand this graph query so those steps can supply their own husk task ranges.
-        bounds = _ods_husk_graph_bounds(rop)
-        if bounds is not None:
-            start, end = bounds
-            cmd += f" -f {start} {end} -i 1"
-    out, err = hou.hscript(f"{cmd} {rop.path()}")
+    cmd = f"render -p -c -F {rop.path()}"
+    out, err = hou.hscript(cmd)
     # hscript emits non-fatal warnings on stderr (e.g. a transient
     # "Local variable 'pdg_input' not found." on the first render evaluation) while still
     # returning a valid step list in `out`. Treat stderr as informational and judge success by
@@ -578,6 +529,16 @@ def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
         parts = n.split("\t")
         # id [ deps ] node
         rop_str = parts[0]
+        # frames
+        frange_part = parts[1]
+        frange = frange_part.replace("( ", "")
+        frange = frange.replace(" )", "")
+        range_parts = frange.split(" ")
+        range_ints = [int(f) for f in range_parts]
+        # handle single frame
+        if len(range_ints) == 1:
+            frame = range_ints[0]
+            range_ints = [frame, frame, 1]
         rop_parts = rop_str.split(" ")
         # first token is the int id generated by hscript render
         _id = rop_parts[0]
@@ -609,14 +570,11 @@ def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
             "rop": path,
             "wedgenum": "",
             "wedge_node": "",
+            "start": range_ints[0],
+            "end": range_ints[1],
+            "step": range_ints[2],
             "render_strategy": _get_render_strategy_for_node(node),
         }
-        if include_frame_range:
-            frange = parts[1].replace("( ", "").replace(" )", "")
-            range_ints = [int(frame) for frame in frange.split(" ")]
-            if len(range_ints) == 1:
-                range_ints = [range_ints[0], range_ints[0], 1]
-            step_dict.update(start=range_ints[0], end=range_ints[1], step=range_ints[2])
         rop_steps.append(step_dict)
     # expand full dependency names once the list is complete
     id_steps = {n["id"]: n for n in rop_steps}
@@ -830,8 +788,7 @@ def _get_job_template(
     husk_parameter_values: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     separate_steps = rop.parm("separate_steps").eval()
-    use_husk = _ods_use_husk(rop)
-    rop_steps = _get_steps(rop, separate_steps, include_frame_range=not use_husk)
+    rop_steps = _get_steps(rop, separate_steps)
     if not rop_steps:
         # A template with no steps is only rejected by CreateJob, after every file has been
         # hashed and uploaded, with an error that names neither the node nor the reason. Fail
@@ -845,7 +802,7 @@ def _get_job_template(
         else []
     )
     steps: list[dict[str, Any]] = []
-    if use_husk:
+    if _ods_use_husk(rop):
         # ODS husk-native path: render a pre-exported USD with standalone husk.
         # No HipFile input (husk never opens the hip). Each render node exports
         # its thin USD at submit time; declare the USD as a per-node IN PATH param
@@ -857,10 +814,20 @@ def _get_job_template(
         # NO default; the absolute exported-USD / output-dir are emitted as
         # parameter values for this submission.
         husk_values: list[dict[str, Any]] = []
-        current_frame = hou.frame()
+        total_tasks = sum(_ods_step_task_count(step) for step in rop_steps)
+        print(
+            f"ODS: Deadline Cloud ROP {rop.path()} ({_ods_describe_rop_range(rop)}) "
+            f"resolved {len(rop_steps)} husk step(s), {total_tasks} task(s)."
+        )
         for node in rop_steps:
+            frame_range = (int(node["start"]), int(node["end"]), int(node["step"]))
+            step_tasks = _ods_step_task_count(node)
+            print(
+                f"ODS: exporting USD Render ROP {node['rop']} for frames "
+                f"{frame_range[0]}-{frame_range[1]}:{frame_range[2]} ({step_tasks} task(s))."
+            )
             export_started = time.monotonic()
-            usd_path = _ods_export_render_usd(node["rop"])
+            usd_path = _ods_export_render_usd(node["rop"], frame_range=frame_range)
             export_seconds = time.monotonic() - export_started
             safe = re.sub(r"[^A-Za-z0-9_]", "_", node["name"])
             usd_param = "RenderUsdFile_{}".format(safe)
@@ -879,14 +846,8 @@ def _get_job_template(
             )
             time_scale = _ods_usd_time_scale(usd_path)
             stage_metadata = _ods_usd_stage_metadata(usd_path)
-            start, end, step = _ods_husk_frame_range(node["rop"], current_frame, stage_metadata)
-            node = dict(node, start=start, end=end, step=step)
             _ods_check_export_frame_range(node, usd_path, stage_metadata)
             print(_ods_export_cost_message(stage_metadata, export_seconds))
-            print(
-                f"ODS: husk tasks for USD Render ROP {node['rop']} use frames "
-                f"{start}-{end}:{step} from its Valid Frame Range setting."
-            )
             dir_params, output_products = _ods_product_dir_params(outdir_param, products)
             for product_dir, param_name in dir_params.items():
                 parameter_definitions.append(
@@ -1015,7 +976,9 @@ def _apply_adaptor_wheels_override(job_template: dict[str, Any], enabled: bool) 
 # back-compat (e.g. headless bundles built before the parm existed).
 
 
-def _ods_export_render_usd(rop_path: str) -> str:
+def _ods_export_render_usd(
+    rop_path: str, frame_range: Optional[tuple[int, int, int]] = None
+) -> str:
     """Export the usdrender ROP's thin render USD at submit time.
 
     Calling render() on a Driver/usdrender ROP writes its ``lopoutput`` thin USD
@@ -1023,8 +986,16 @@ def _ods_export_render_usd(rop_path: str) -> str:
     and, headless, skips the husk stage. That exported layer is exactly what husk
     needs.
 
-    Returns the absolute path (forward slashes) of the exported ``__render__.usd``.
-    The render outputs are read from it by ``_ods_render_products_from_usd``.
+    Args:
+        rop_path: Houdini path to the USD Render ROP to export.
+        frame_range: Optional ``(start, end, increment)`` range from the Deadline Cloud
+            ROP plan. When given, ``trange`` is temporarily switched to ``1`` (normal
+            frame range) so ``rop.render(frame_range=...)`` exports those exact frames
+            even when the ROP is set to Current Frame or From Stage.
+
+    Returns:
+        The absolute path (forward slashes) of the exported ``__render__.usd``.
+        The render outputs are read from it by ``_ods_render_products_from_usd``.
     """
     rop = hou.node(rop_path)
     if rop is None:
@@ -1074,6 +1045,7 @@ def _ods_export_render_usd(rop_path: str) -> str:
     husk_debug = rop.parm("husk_debug")
     rendercommand = rop.parm("rendercommand")
     allframesatonce = rop.parm("allframesatonce")
+    trange = rop.parm("trange")
     lopoutput_parm = lopoutput
 
     def _remember(parm):
@@ -1135,11 +1107,21 @@ def _ods_export_render_usd(rop_path: str) -> str:
         # then the now-empty render command fails to launch and raises OperationFailed,
         # which we swallow. This avoids the bug where rop.render() with husk_debug=1 ran
         # a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
+        if frame_range is not None and trange is not None:
+            # Put the ROP into ordinary frame-range mode while exporting an explicit
+            # plan range, matching the stock Hython adaptor (houdini_handler.py). This
+            # lets rop.render(frame_range=...) succeed even when the ROP is set to
+            # "From Stage" on a stage without authored time codes, or "Current Frame".
+            saved.append(_remember(trange))
+            trange.set(1)
         if rendercommand is not None:
             saved.append(_remember(rendercommand))
             rendercommand.set("")
         try:
-            rop.render(verbose=False)
+            if frame_range is not None:
+                rop.render(frame_range=frame_range, verbose=False)
+            else:
+                rop.render(verbose=False)
         except hou.OperationFailed:
             # Expected when rendercommand was blanked: the USD export already ran; only
             # the (empty) husk launch failed. Verified below by checking the file exists.
@@ -1417,49 +1399,40 @@ def _ods_authored_time_range(stage_metadata: dict[str, Any]) -> Optional[tuple[f
     return start, end
 
 
-def _ods_husk_frame_range(
-    rop_path: str, current_frame: float, stage_metadata: dict[str, Any]
-) -> tuple[int, int, int]:
-    """Return the whole frames exported by this USD Render ROP.
+def _ods_step_task_count(node: Dict[str, Any]) -> int:
+    """Return the number of tasks OpenJD schedules for a step's frame range."""
+    first, last = sorted((int(node["start"]), int(node["end"])))
+    step = max(1, abs(int(node.get("step", 1))))
+    return (last - first) // step + 1
 
-    Args:
-        rop_path: USD Render ROP used for the export.
-        current_frame: Houdini frame at the start of submission.
-        stage_metadata: Root-layer metadata from the render USD export.
 
-    Returns:
-        First frame, last scheduled frame, and increment.
+def _ods_last_scheduled_frame(node: Dict[str, Any]) -> tuple[float, float]:
+    """Return ``(first_frame, last_scheduled_frame)`` for a step's frame range."""
+    first, last = sorted((float(node["start"]), float(node["end"])))
+    step = abs(float(node.get("step", 1)))
+    if step > 1:
+        last = first + int((last - first) // step) * step
+    return first, last
 
-    Raises:
-        NonValidInputError: The ROP range cannot be represented as husk tasks.
-    """
-    rop = hou.node(rop_path)
-    mode = rop.parm("trange").evalAsString()
+
+def _ods_describe_rop_range(rop: hou.Node) -> str:
+    """Summarize a Deadline Cloud ROP's evaluated frame range for stdout logs."""
+    trange_parm = rop.parm("trange")
+    mode = trange_parm.evalAsString() if trange_parm is not None else None
     if mode == "off":
-        start, end, increment = current_frame, current_frame, 1.0
-    elif mode == "stage":
-        time_range = _ods_authored_time_range(stage_metadata)
-        if time_range is None:
-            raise NonValidInputError(
-                f"USD Render ROP {rop_path} uses Render Frame Range From Stage, but the "
-                "export did not author a start and end time code. Set the source stage's "
-                "time code range or select Render Frame Range on the USD Render ROP."
-            )
-        start, end = time_range
-        increment = rop.parm("foffset3").eval()
-    else:
-        start, end, increment = rop.parmTuple("f").eval()
-
-    if not all(float(value).is_integer() for value in (start, end, increment)) or increment < 1:
-        raise NonValidInputError(
-            f"USD Render ROP {rop_path} requests frames {start:g}-{end:g} with increment "
-            f"{increment:g}. Husk tasks require whole frames and a positive whole-frame increment."
-        )
-    first, last = sorted((int(start), int(end)))
-    step = int(increment)
-    # Houdini authors the last sampled frame, which can be before the range end.
-    last = first + (last - first) // step * step
-    return first, last, step
+        try:
+            return f"current frame {int(hou.frame())}"
+        except Exception:
+            return "current frame"
+    frames_parm = rop.parmTuple("f")
+    if frames_parm is not None:
+        try:
+            f1, f2, f3 = frames_parm.eval()[:3]
+            prefix = f"{mode} " if isinstance(mode, str) and mode else ""
+            return f"{prefix}{f1:g}-{f2:g}:{f3:g}"
+        except Exception:
+            pass
+    return str(mode) if isinstance(mode, str) and mode else "unknown range"
 
 
 def _ods_export_cost_message(stage_metadata: dict[str, Any], seconds: float) -> str:
@@ -1489,35 +1462,37 @@ def _ods_check_export_frame_range(
     """Fail the submission when the exported render USD misses frames of the job.
 
     The farm renders every task from the one exported ``__render__.usd``. If the export
-    holds fewer frames than the job (for example only the first frame), tasks can
-    render the wrong frame and the job still succeeds. The check uses the
+    holds fewer frames than the job (for example only the first frame), every task
+    renders the same frame and the job still succeeds. The same happens when the job's
+    frame range is wider than the render ROP's own range. The check uses the
     ``startTimeCode``/``endTimeCode`` the export authored. An export that does not
     author both is not checked, and a warning says so.
 
     Args:
-        node: Husk step dict with the USD Render ROP's task frame range.
+        node: Step dict from ``_get_steps`` (``rop``, ``start``, ``end``).
         usd_path: Path of the exported render USD, for the error message.
         stage_metadata: Root-layer metadata from ``_ods_usd_stage_metadata``.
 
     Raises:
         NonValidInputError: The export's time code range does not cover the job's frames.
     """
-    job_start, job_end = sorted((float(node["start"]), float(node["end"])))
+    job_start, job_end = _ods_last_scheduled_frame(node)
     time_range = _ods_authored_time_range(stage_metadata)
     if time_range is None:
         print(
-            f"ODS: warning: the USD exported from USD Render ROP {node['rop']} authors no "
-            f"frame range. Could not check its Valid Frame Range ({job_start:g}-{job_end:g})."
+            f"ODS: warning: the USD exported from {node['rop']} authors no frame range, so "
+            f"it was not checked against the Deadline Cloud ROP plan ({job_start:g}-{job_end:g})."
         )
         return
     start, end = time_range
     if start <= job_start and end >= job_end:
         return
     raise NonValidInputError(
-        f"USD Render ROP {node['rop']} requests husk frames {job_start:g}-{job_end:g} "
-        f"through its Valid Frame Range setting, but its USD export holds frames "
-        f"{start:g}-{end:g}. Check the USD Render ROP's export settings and the source "
-        f"stage's time range. Export: {usd_path}"
+        f"husk render path: the USD exported from {node['rop']} holds frames "
+        f"{start:g}-{end:g}, but the Deadline Cloud ROP plan renders frames "
+        f"{job_start:g}-{job_end:g}. Tasks outside that range would render the wrong frame. "
+        f"Check the Deadline Cloud ROP's frame range and {node['rop']}'s export settings. "
+        f"Export: {usd_path}"
     )
 
 
