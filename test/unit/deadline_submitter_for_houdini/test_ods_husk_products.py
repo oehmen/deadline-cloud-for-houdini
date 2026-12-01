@@ -980,7 +980,7 @@ def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata
         parameter_values = []
         template = _get_job_template(dc_rop, husk_parameter_values=parameter_values)
 
-    export_mock.assert_called_once_with("/stage/beauty")
+    export_mock.assert_called_once_with("/stage/beauty", frame_range=(1001, 1004, 1))
     assert "ODS: exported frames 1001-1004 for husk in " in capsys.readouterr().out
     products_mock.assert_called_once_with(
         "A:/shot/_ods_husk_export/r.usd", "/Render/rendersettings"
@@ -1138,7 +1138,8 @@ def test_get_job_template_husk_fails_when_export_holds_only_the_first_frame():
         patch.object(submitter.hou, "node", return_value=None),
     ):
         with pytest.raises(
-            NonValidInputError, match="holds frames 1-1, but the job renders frames 1-5"
+            NonValidInputError,
+            match="holds frames 1-1, but the Deadline Cloud ROP plan renders frames 1-5",
         ):
             _get_job_template(dc_rop)
 
@@ -1179,3 +1180,221 @@ def test_check_export_frame_range_is_silent_when_the_range_covers_the_job(capsys
     )
 
     assert capsys.readouterr().out == ""
+
+
+def test_export_render_usd_passes_frame_range_and_restores_trange(tmp_path):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    trange = Mock()
+    state = {"raw": "stage", "eval": 3}
+    trange.rawValue.side_effect = lambda: state["raw"]
+    trange.eval.side_effect = lambda: state["eval"]
+    trange.evalAsString.side_effect = lambda: state["raw"]
+    trange.set.side_effect = lambda v: state.update(raw=v, eval=v)
+    parms["trange"] = trange
+    seen: list[tuple] = []
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen.append((parms["trange"].eval(), frame_range))
+        export_dir = Path(parms["savetodirectory_directory"].eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+    ):
+        _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(101, 105, 2))
+
+    assert seen == [(1, (101, 105, 2))]
+    assert parms["trange"].rawValue() == "stage"
+
+
+def test_check_export_frame_range_uses_last_scheduled_step_frame():
+    node = {"rop": "/stage/beauty", "start": 11, "end": 16, "step": 2}
+
+    # OpenJD schedules 11, 13, 15 — an export covering 11..15 is valid.
+    _ods_check_export_frame_range(
+        node, "A:/shot/r.usd", {"startTimeCode": 11.0, "endTimeCode": 15.0}
+    )
+
+    with pytest.raises(NonValidInputError, match="renders frames 11-15"):
+        _ods_check_export_frame_range(
+            node, "A:/shot/r.usd", {"startTimeCode": 11.0, "endTimeCode": 13.0}
+        )
+
+
+def test_get_job_template_husk_logs_deadline_rop_range_before_export(capsys):
+    dc_rop = _mock_dc_rop()
+    dc_rop.parmTuple.return_value.eval.return_value = (5520.0, 5522.0, 1.0)
+    orig_parm = dc_rop.parm.side_effect
+
+    def _parm(name):
+        if name == "trange":
+            return Mock(evalAsString=Mock(return_value="normal"))
+        return orig_parm(name)
+
+    dc_rop.parm.side_effect = _parm
+    step_node = {
+        "rop": "/stage/FG_beauty",
+        "name": "/stage/FG_beauty-1",
+        "start": 5520,
+        "end": 5522,
+        "step": 1,
+        "render_strategy": submitter.RenderStrategy.PARALLEL,
+    }
+    products = [("/Render/Products/main", "A:/shot/main", "main.$F4.exr")]
+    out_before_export: list[str] = []
+
+    def _fake_export(rop_path, frame_range=None):
+        out_before_export.append(capsys.readouterr().out)
+        return "A:/shot/_ods_husk_export/r.usd"
+
+    with (
+        patch.object(submitter, "_get_steps", return_value=[step_node]),
+        patch.object(submitter, "_ods_export_render_usd", side_effect=_fake_export) as export_mock,
+        patch.object(submitter, "_ods_render_products_from_usd", return_value=products),
+        patch.object(submitter, "_ods_usd_time_scale", return_value=(24.0, 24.0)),
+        patch.object(
+            submitter,
+            "_ods_usd_stage_metadata",
+            return_value={"startTimeCode": 5520.0, "endTimeCode": 5522.0},
+        ),
+        patch.object(submitter.hou, "node", return_value=None),
+    ):
+        _get_job_template(dc_rop)
+
+    export_mock.assert_called_once_with("/stage/FG_beauty", frame_range=(5520, 5522, 1))
+    assert len(out_before_export) == 1
+    assert "Deadline Cloud ROP /out/deadline_cloud1 (normal 5520-5522:1)" in out_before_export[0]
+    assert "resolved 1 husk step(s), 3 task(s)." in out_before_export[0]
+    assert "exporting USD Render ROP /stage/FG_beauty for frames 5520-5522:1 (3 task(s))." in (
+        out_before_export[0]
+    )
+
+
+def test_headless_husk_exports_and_schedules_from_deadline_rop_plan(capsys):
+    dc_rop = _mock_dc_rop()
+    dc_rop.type().name.return_value = "deadline_cloud"
+    dc_rop.parmTuple.return_value.eval.return_value = (11.0, 16.0, 2.0)
+    orig_parm = dc_rop.parm.side_effect
+
+    def _parm(name):
+        if name == "separate_steps":
+            return Mock(eval=Mock(return_value=1))
+        if name == "trange":
+            return Mock(evalAsString=Mock(return_value="normal"))
+        return orig_parm(name)
+
+    dc_rop.parm.side_effect = _parm
+    beauty_rop = Mock()
+    beauty_rop.type().name.return_value = "usdrender_rop"
+    beauty_rop.parm.return_value = None
+    matte_rop = Mock()
+    matte_rop.type().name.return_value = "usdrender_rop"
+    matte_rop.parm.return_value = None
+    nodes = {
+        "/out/deadline_cloud1": dc_rop,
+        "/stage/beauty": beauty_rop,
+        "/stage/matte": matte_rop,
+    }
+    dc_rop.inputs.return_value = [matte_rop]
+    render_plan = (
+        "1 [ ] /stage/beauty \t( 11 16 2 )\n"
+        "2 [ 1 ] /stage/matte \t( 3 3 1 )\n"
+        "3 [ 2 ] /out/deadline_cloud1 \t( 11 16 2 )\n"
+    )
+    exports = ["A:/shot/beauty.usd", "A:/shot/matte.usd"]
+    products = [("/Render/Products/main", "A:/shot/main", "main.$F4.exr")]
+    metadata = [
+        {"startTimeCode": 11.0, "endTimeCode": 15.0},
+        {"startTimeCode": 3.0, "endTimeCode": 3.0},
+    ]
+    headless = submitter.HoudiniSubmitter("/out/deadline_cloud1")
+    settings = submitter.HoudiniSubmitterSettings()
+    with (
+        patch.object(submitter.hou, "node", side_effect=nodes.get),
+        patch.object(submitter.hou, "hscript", return_value=(render_plan, "")),
+        patch.object(submitter, "_ods_export_render_usd", side_effect=exports) as export_mock,
+        patch.object(submitter, "_ods_render_products_from_usd", return_value=products),
+        patch.object(submitter, "_ods_usd_time_scale", return_value=(24.0, 24.0)),
+        patch.object(submitter, "_ods_usd_stage_metadata", side_effect=metadata),
+        patch.object(submitter, "get_queue_parameter_values_as_openjd", return_value=[]),
+    ):
+        values = headless.get_parameter_values(settings, [])
+        template = headless.get_job_template(settings)
+
+    assert [p["value"] for p in values if p["name"].startswith("RenderUsdFile_")] == exports
+    assert export_mock.call_args_list == [
+        (("/stage/beauty",), {"frame_range": (11, 16, 2)}),
+        (("/stage/matte",), {"frame_range": (3, 3, 1)}),
+    ]
+    beauty, matte = template["steps"]
+    assert beauty["parameterSpace"]["taskParameterDefinitions"][0]["range"] == "11-16:2"
+    assert matte["parameterSpace"]["taskParameterDefinitions"][0]["range"] == "3-3:1"
+    assert matte["dependencies"] == [{"dependsOn": beauty["name"]}]
+    stdout = capsys.readouterr().out
+    assert "resolved 2 husk step(s), 4 task(s)." in stdout
+
+
+def test_export_render_usd_leaves_non_stage_trange_untouched(tmp_path):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    trange = Mock()
+    trange.evalAsString.return_value = "off"
+    parms["trange"] = trange
+    seen_ranges: list = []
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen_ranges.append(frame_range)
+        export_dir = Path(parms["savetodirectory_directory"].eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+    ):
+        _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
+
+    assert seen_ranges == [(4, 6, 1)]
+    trange.set.assert_not_called()
+
+
+def test_export_render_usd_names_rop_when_stage_trange_is_locked(tmp_path):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    perm_error = type("PermissionError", (Exception,), {})
+    trange = Mock()
+    trange.evalAsString.return_value = "stage"
+    trange.rawValue.return_value = "stage"
+    trange.eval.return_value = 3
+    trange.set.side_effect = perm_error("locked")
+    parms["trange"] = trange
+
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "PermissionError", perm_error, create=True),
+    ):
+        with pytest.raises(NonValidInputError, match="/stage/usdrender_rop1.*locked"):
+            _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))

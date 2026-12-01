@@ -814,9 +814,20 @@ def _get_job_template(
         # NO default; the absolute exported-USD / output-dir are emitted as
         # parameter values for this submission.
         husk_values: list[dict[str, Any]] = []
+        total_tasks = sum(_ods_step_task_count(step) for step in rop_steps)
+        print(
+            f"ODS: Deadline Cloud ROP {rop.path()} ({_ods_describe_rop_range(rop)}) "
+            f"resolved {len(rop_steps)} husk step(s), {total_tasks} task(s)."
+        )
         for node in rop_steps:
+            frame_range = (int(node["start"]), int(node["end"]), int(node["step"]))
+            step_tasks = _ods_step_task_count(node)
+            print(
+                f"ODS: exporting USD Render ROP {node['rop']} for frames "
+                f"{frame_range[0]}-{frame_range[1]}:{frame_range[2]} ({step_tasks} task(s))."
+            )
             export_started = time.monotonic()
-            usd_path = _ods_export_render_usd(node["rop"])
+            usd_path = _ods_export_render_usd(node["rop"], frame_range=frame_range)
             export_seconds = time.monotonic() - export_started
             safe = re.sub(r"[^A-Za-z0-9_]", "_", node["name"])
             usd_param = "RenderUsdFile_{}".format(safe)
@@ -965,7 +976,9 @@ def _apply_adaptor_wheels_override(job_template: dict[str, Any], enabled: bool) 
 # back-compat (e.g. headless bundles built before the parm existed).
 
 
-def _ods_export_render_usd(rop_path: str) -> str:
+def _ods_export_render_usd(
+    rop_path: str, frame_range: Optional[tuple[int, int, int]] = None
+) -> str:
     """Export the usdrender ROP's thin render USD at submit time.
 
     Calling render() on a Driver/usdrender ROP writes its ``lopoutput`` thin USD
@@ -973,8 +986,17 @@ def _ods_export_render_usd(rop_path: str) -> str:
     and, headless, skips the husk stage. That exported layer is exactly what husk
     needs.
 
-    Returns the absolute path (forward slashes) of the exported ``__render__.usd``.
-    The render outputs are read from it by ``_ods_render_products_from_usd``.
+    Args:
+        rop_path: Houdini path to the USD Render ROP to export.
+        frame_range: Optional ``(start, end, increment)`` range from the Deadline Cloud
+            ROP plan. When given and the ROP is in ``From Stage`` mode, ``trange`` is
+            temporarily switched to ``1`` (normal frame range) so
+            ``rop.render(frame_range=...)`` exports those exact frames even without
+            authored stage time codes.
+
+    Returns:
+        The absolute path (forward slashes) of the exported ``__render__.usd``.
+        The render outputs are read from it by ``_ods_render_products_from_usd``.
     """
     rop = hou.node(rop_path)
     if rop is None:
@@ -1024,6 +1046,7 @@ def _ods_export_render_usd(rop_path: str) -> str:
     husk_debug = rop.parm("husk_debug")
     rendercommand = rop.parm("rendercommand")
     allframesatonce = rop.parm("allframesatonce")
+    trange = rop.parm("trange")
     lopoutput_parm = lopoutput
 
     def _remember(parm):
@@ -1085,11 +1108,28 @@ def _ods_export_render_usd(rop_path: str) -> str:
         # then the now-empty render command fails to launch and raises OperationFailed,
         # which we swallow. This avoids the bug where rop.render() with husk_debug=1 ran
         # a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
+        if frame_range is not None and trange is not None and trange.evalAsString() == "stage":
+            # "From Stage" ignores explicit frame ranges and fails when the stage has no
+            # authored time codes. Temporarily switch to ordinary frame-range mode (1)
+            # while exporting, matching the stock Hython adaptor (houdini_handler.py).
+            saved.append(_remember(trange))
+            try:
+                trange.set(1)
+            except hou.PermissionError as exc:
+                raise NonValidInputError(
+                    f"USD Render ROP {rop_path} uses Render Frame Range From Stage, and its "
+                    "'trange' parameter is locked so the husk submitter cannot switch it to "
+                    "export the Deadline Cloud ROP's frame range. Unlock 'trange' or switch "
+                    "the USD Render ROP to Render Frame Range."
+                ) from exc
         if rendercommand is not None:
             saved.append(_remember(rendercommand))
             rendercommand.set("")
         try:
-            rop.render(verbose=False)
+            if frame_range is not None:
+                rop.render(frame_range=frame_range, verbose=False)
+            else:
+                rop.render(verbose=False)
         except hou.OperationFailed:
             # Expected when rendercommand was blanked: the USD export already ran; only
             # the (empty) husk launch failed. Verified below by checking the file exists.
@@ -1367,6 +1407,42 @@ def _ods_authored_time_range(stage_metadata: dict[str, Any]) -> Optional[tuple[f
     return start, end
 
 
+def _ods_step_task_count(node: Dict[str, Any]) -> int:
+    """Return the number of tasks OpenJD schedules for a step's frame range."""
+    first, last = sorted((int(node["start"]), int(node["end"])))
+    step = max(1, abs(int(node.get("step", 1))))
+    return (last - first) // step + 1
+
+
+def _ods_last_scheduled_frame(node: Dict[str, Any]) -> tuple[float, float]:
+    """Return ``(first_frame, last_scheduled_frame)`` for a step's frame range."""
+    first, last = sorted((float(node["start"]), float(node["end"])))
+    step = abs(float(node.get("step", 1)))
+    if step > 1:
+        last = first + int((last - first) // step) * step
+    return first, last
+
+
+def _ods_describe_rop_range(rop: hou.Node) -> str:
+    """Summarize a Deadline Cloud ROP's evaluated frame range for stdout logs."""
+    trange_parm = rop.parm("trange")
+    mode = trange_parm.evalAsString() if trange_parm is not None else None
+    if mode == "off":
+        try:
+            return f"current frame {int(hou.frame())}"
+        except Exception:
+            return "current frame"
+    frames_parm = rop.parmTuple("f")
+    if frames_parm is not None:
+        try:
+            f1, f2, f3 = frames_parm.eval()[:3]
+            prefix = f"{mode} " if isinstance(mode, str) and mode else ""
+            return f"{prefix}{f1:g}-{f2:g}:{f3:g}"
+        except Exception:
+            pass
+    return str(mode) if isinstance(mode, str) and mode else "unknown range"
+
+
 def _ods_export_cost_message(stage_metadata: dict[str, Any], seconds: float) -> str:
     """Describe the submit-time husk USD export for the submission log.
 
@@ -1408,12 +1484,12 @@ def _ods_check_export_frame_range(
     Raises:
         NonValidInputError: The export's time code range does not cover the job's frames.
     """
-    job_start, job_end = sorted((float(node["start"]), float(node["end"])))
+    job_start, job_end = _ods_last_scheduled_frame(node)
     time_range = _ods_authored_time_range(stage_metadata)
     if time_range is None:
         print(
             f"ODS: warning: the USD exported from {node['rop']} authors no frame range, so "
-            f"it was not checked against the job's frames {job_start:g}-{job_end:g}."
+            f"it was not checked against the Deadline Cloud ROP plan ({job_start:g}-{job_end:g})."
         )
         return
     start, end = time_range
@@ -1421,9 +1497,10 @@ def _ods_check_export_frame_range(
         return
     raise NonValidInputError(
         f"husk render path: the USD exported from {node['rop']} holds frames "
-        f"{start:g}-{end:g}, but the job renders frames {job_start:g}-{job_end:g}. "
-        "Tasks outside that range would render the wrong frame. Make the render ROP's "
-        f"frame range cover the job's frames. Export: {usd_path}"
+        f"{start:g}-{end:g}, but the Deadline Cloud ROP plan renders frames "
+        f"{job_start:g}-{job_end:g}. Tasks outside that range would render the wrong frame. "
+        f"Check the Deadline Cloud ROP's frame range and {node['rop']}'s export settings. "
+        f"Export: {usd_path}"
     )
 
 
