@@ -65,6 +65,22 @@ To use the Houdini submitter:
 
 The Deadline Cloud submission will automatically parse the connected `/out` network tree and submit each node as a step in the job maintaining the dependency tree. Using non-default render networks other than `/out` is also supported.
 
+#### OpenColorIO
+
+The submitter uses the Houdini session's `OCIO` value for the job. A file-based
+config and its existing relative LUT directories travel as job attachments.
+A built-in `ocio://` URI is passed to the worker directly. If `OCIO` is unset,
+the submitter leaves the job environment unchanged.
+
+Use dedicated relative LUT directories for portable jobs. The submitter warns
+about missing directories, absolute paths, and context-variable search paths.
+For LUTs beside the config, attach the individual files or move them into a
+dedicated relative LUT directory before submitting.
+
+In husk mode, the submitter discovers input attachments when it creates the job
+bundle. The Job Attachments tab can be empty before Submit even when the bundle
+will include the OCIO config and LUT directories.
+
 ### Adaptor
 
 The Houdini Adaptor implements the [OpenJD][openjd-adaptor-runtime] interface that allows render workloads to launch Houdini and feed it commands. This gives the following benefits:

@@ -109,6 +109,7 @@ def _validate_files(installation_path: Path) -> None:
     # Check the Houdini module is here and there's a version file
     submitter_module_dir = [f.name for f in (python_dir / "deadline_cloud_for_houdini").iterdir()]
     assert "_version.py" in submitter_module_dir
+    assert "_ocio.py" in submitter_module_dir
 
 
 # TODO: Add a similar test to above for valiating the HOUDINI_PACKAGE_DIR env variable is set by the installer

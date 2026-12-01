@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import copy
 import logging
@@ -53,6 +53,13 @@ from ._assets import (
     _IGNORE_REF_PARMS as IGNORE_REF_PARMS,  # noqa
     _IGNORE_REF_VALUES as IGNORE_REF_VALUES,  # noqa
 )
+from ._ocio import (
+    OCIO_CONFIG_PARAMETER,
+    add_ocio_job_environment,
+    is_ocio_file,
+    session_ocio_config,
+    with_ocio_assets,
+)
 from ._version import version
 from .hip_settings import HoudiniSubmitterUISettings
 import hou
@@ -99,6 +106,7 @@ class HoudiniSubmitterSettings(BaseSubmitterSettings):
     rop_node_path: str = ""
     include_adaptor_wheels: bool = False
     adaptor_wheels: str = ""
+    ocio_config: str = field(default_factory=session_ocio_config)
 
     def __post_init__(self) -> None:
         # The AYON bridge shares settings across its separate submitter instances.
@@ -213,15 +221,16 @@ class HoudiniSubmitter(BaseSubmitter):
                     refs = _get_scene_asset_references(rop, evaluate=True).union(
                         _get_evaluated_asset_references(rop, manual_only=True)
                     )
-                    settings.input_filenames = sorted(refs.input_filenames)
-                    settings.input_directories = sorted(refs.input_directories)
-                    settings.output_directories = sorted(refs.output_directories)
-                    if settings.output_directories:
-                        settings.output_path = settings.output_directories[0]
                 except Exception:
                     # Scene scan can fail (e.g. missing/locked nodes); keep the
-                    # baseline rather than breaking settings collection.
-                    pass
+                    # hip-file baseline rather than breaking settings collection.
+                    refs = AssetReferences(input_filenames=set(settings.input_filenames))
+                refs = with_ocio_assets(refs, settings.ocio_config)
+                settings.input_filenames = sorted(refs.input_filenames)
+                settings.input_directories = sorted(refs.input_directories)
+                settings.output_directories = sorted(refs.output_directories)
+                if settings.output_directories:
+                    settings.output_path = settings.output_directories[0]
 
         return settings
 
@@ -303,6 +312,7 @@ class HoudiniSubmitter(BaseSubmitter):
             houdini_settings.adaptor_wheels
         )
         _apply_adaptor_wheels_override(job_template, wheels_enabled)
+        add_ocio_job_environment(job_template, houdini_settings.ocio_config)
 
         return job_template
 
@@ -366,6 +376,8 @@ class HoudiniSubmitter(BaseSubmitter):
             for param in queue_parameters
             if "value" in param and param["value"] not in (None, "")
         }
+        if is_ocio_file(houdini_settings.ocio_config):
+            caller_values[OCIO_CONFIG_PARAMETER] = houdini_settings.ocio_config
         merged: list[dict[str, Any]] = [
             {"name": param["name"], "value": caller_values.get(param["name"], param["value"])}
             for param in parameter_values
@@ -378,13 +390,16 @@ class HoudiniSubmitter(BaseSubmitter):
         )
         return merged
 
-    def get_asset_references(self, settings: BaseSubmitterSettings) -> AssetReferences:
+    def get_asset_references(self, settings: Optional[BaseSubmitterSettings]) -> AssetReferences:
         """Collect attachments from the same export as the job template."""
         rop = self._require_rop()
+        if settings is None:
+            settings = HoudiniSubmitterSettings()
         houdini_settings = cast(HoudiniSubmitterSettings, settings)
         refs = _get_scene_asset_references(rop, evaluate=True).union(
             _get_evaluated_asset_references(rop, manual_only=True)
         )
+        refs = with_ocio_assets(refs, houdini_settings.ocio_config)
         if _ods_use_husk(rop):
             submission = self._get_husk_submission(rop, houdini_settings)
             try:
@@ -2116,16 +2131,14 @@ def _create_job_bundle(
     asset_references: AssetReferences,
     host_requirements: Optional[Dict[str, Any]] = None,
 ) -> list[str]:
-    """Write the job bundle and return any husk dependency warnings."""
+    """Write the job bundle and return any attachment warnings."""
     # Drive the unified HoudiniSubmitter engine so the GUI submit/export path
     # and headless consumers (e.g. AYON) build the template + parameter values
     # through one implementation. Pass the submitter's own get_settings() (read
     # from this ROP) so the settings-driven builders see the node's real values;
     # the produced bundle matches what the node configures.
-    # The dialog-provided asset_references are written as-is (they carry the
-    # user's Job Attachments edits) rather than re-scanned, so scan_assets=False
-    # skips get_settings()'s scene/USD asset walk whose output this path would
-    # only discard (the dialog already scanned the scene once when it opened).
+    # Preserve the dialog's Job Attachments edits and add only the session's
+    # OCIO dependencies. The dialog already scanned the scene when it opened.
     submitter = HoudiniSubmitter(rop_node.path())
     settings = submitter.get_settings(scan_assets=False)
     job_template = submitter.get_job_template(settings, host_requirements)
@@ -2142,6 +2155,7 @@ def _create_job_bundle(
         else []
     )
 
+    asset_references = with_ocio_assets(asset_references, settings.ocio_config, warnings=warnings)
     job_bundle_path = Path(job_bundle_dir)
     with open(job_bundle_path / "template.yaml", "w", encoding="utf8") as f:
         deadline_yaml_dump(job_template, f, indent=1)
@@ -2152,8 +2166,8 @@ def _create_job_bundle(
     return warnings
 
 
-def _show_husk_dependency_warnings(parent, warnings: list[str]) -> None:
-    """Show the missing paths above the Deadline Cloud progress dialog."""
+def _show_job_bundle_warnings(parent, warnings: list[str]) -> None:
+    """Show attachment warnings above the Deadline Cloud progress dialog."""
     if not warnings:
         return
 
@@ -2162,7 +2176,7 @@ def _show_husk_dependency_warnings(parent, warnings: list[str]) -> None:
     message = QMessageBox(QApplication.activeModalWidget() or parent)
     message.setIcon(QMessageBox.Warning)
     message.setWindowTitle("Deadline Cloud Job Submission")
-    message.setText("Some dependencies in the exported render USD could not be resolved.")
+    message.setText("Some job dependencies could not be attached.")
     message.setDetailedText("\n\n".join(warnings))
     message.exec_()
 
@@ -2202,7 +2216,7 @@ def save_bundle_callback(kwargs):
         job_bundle_dir = create_job_history_bundle_dir("houdini", name)
         warnings = _create_job_bundle(node, job_bundle_dir, asset_references)
         if warnings:
-            _show_husk_dependency_warnings(hou.qt.mainWindow(), warnings)
+            _show_job_bundle_warnings(hou.qt.mainWindow(), warnings)
         print("Saved the submission as a job bundle:")
         print(job_bundle_dir)
         if sys.platform == "win32":
@@ -2592,7 +2606,7 @@ def _make_create_bundle_callback(rop_node):
             live_node, job_bundle_dir, asset_references, host_requirements
         )
         if warnings:
-            _show_husk_dependency_warnings(widget, warnings)
+            _show_job_bundle_warnings(widget, warnings)
         return None
 
     return _on_create_job_bundle
