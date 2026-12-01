@@ -31,6 +31,7 @@ setattr(
 )
 setattr(this_module, "exit", Mock(name=module_name + ".exit"))
 setattr(this_module, "fileReferences", Mock(name=module_name + ".fileReferences"))
+setattr(this_module, "frame", Mock(name=module_name + ".frame", return_value=1.0))
 setattr(this_module, "folderType", Mock(name=module_name + ".FolderParmTemplate"))
 setattr(this_module, "hipFile", Mock(name=module_name + ".hipFile"))
 setattr(this_module, "hscript", Mock(name=module_name + ".hscript"))

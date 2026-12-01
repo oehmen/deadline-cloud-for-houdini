@@ -916,13 +916,13 @@ def test_multi_product_step_embeds_stage_metadata():
     assert 'upAxis = "Z"' in layer["data"]
 
 
-def _mock_dc_rop():
+def _mock_dc_rop(separate_steps=0):
     def _parm(name):
         p = Mock()
         if name == "ods_use_husk":
             p.eval.return_value = 1
         elif name == "separate_steps":
-            p.eval.return_value = 0
+            p.eval.return_value = separate_steps
         elif name == "name":
             p.evalAsString.return_value = "Husk Job"
         elif name == "description":
@@ -937,6 +937,18 @@ def _mock_dc_rop():
     rop.path.return_value = "/out/deadline_cloud1"
     rop.userData.return_value = None
     rop.parm.side_effect = _parm
+    return rop
+
+
+def _mock_usd_render_rop(frames, *, mode="normal", stage_increment=1):
+    rop = Mock()
+    rop.type().name.return_value = "usdrender_rop"
+    rop.parmTuple.return_value.eval.return_value = frames
+    parms = {
+        "trange": Mock(evalAsString=Mock(return_value=mode)),
+        "foffset3": Mock(eval=Mock(return_value=stage_increment)),
+    }
+    rop.parm.side_effect = parms.get
     return rop
 
 
@@ -975,7 +987,7 @@ def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata
         patch.object(
             submitter, "_ods_usd_stage_metadata", return_value=stage_meta
         ) as metadata_mock,
-        patch.object(submitter.hou, "node", return_value=None),
+        patch.object(submitter.hou, "node", return_value=_mock_usd_render_rop((1001, 1004, 1))),
     ):
         parameter_values = []
         template = _get_job_template(dc_rop, husk_parameter_values=parameter_values)
@@ -1030,7 +1042,7 @@ def test_get_job_template_husk_single_product_uses_o_without_override_layer():
         patch.object(submitter, "_ods_render_products_from_usd", return_value=products),
         patch.object(submitter, "_ods_usd_time_scale", return_value=(30.0, 30.0)),
         patch.object(submitter, "_ods_usd_stage_metadata", return_value={"metersPerUnit": 1.0}),
-        patch.object(submitter.hou, "node", return_value=None),
+        patch.object(submitter.hou, "node", return_value=_mock_usd_render_rop((1001, 1002, 1))),
     ):
         template = _get_job_template(dc_rop)
 
@@ -1107,7 +1119,7 @@ def test_check_export_frame_range_accepts_covering_or_unauthored_ranges(meta, st
 def test_check_export_frame_range_rejects_a_short_export(meta, start, end):
     node = {"rop": "/stage/beauty", "start": start, "end": end}
 
-    with pytest.raises(NonValidInputError, match="/stage/beauty holds frames"):
+    with pytest.raises(NonValidInputError, match="USD Render ROP /stage/beauty requests husk"):
         _ods_check_export_frame_range(node, "A:/shot/r.usd", meta)
 
 
@@ -1135,10 +1147,10 @@ def test_get_job_template_husk_fails_when_export_holds_only_the_first_frame():
             "_ods_usd_stage_metadata",
             return_value={"startTimeCode": 1.0, "endTimeCode": 1.0},
         ),
-        patch.object(submitter.hou, "node", return_value=None),
+        patch.object(submitter.hou, "node", return_value=_mock_usd_render_rop((1, 5, 1))),
     ):
         with pytest.raises(
-            NonValidInputError, match="holds frames 1-1, but the job renders frames 1-5"
+            NonValidInputError, match=r"requests husk frames 1-5.*export holds frames 1-1"
         ):
             _get_job_template(dc_rop)
 
@@ -1179,3 +1191,58 @@ def test_check_export_frame_range_is_silent_when_the_range_covers_the_job(capsys
     )
 
     assert capsys.readouterr().out == ""
+
+
+def test_headless_husk_uses_each_render_rop_range_and_keeps_dependencies(capsys):
+    dc_rop = _mock_dc_rop(separate_steps=1)
+    dc_rop.type().name.return_value = "deadline_cloud"
+    nodes = {
+        "/out/deadline_cloud1": dc_rop,
+        "/stage/beauty": _mock_usd_render_rop((101, 106, 2)),
+        "/stage/matte": _mock_usd_render_rop((1, 60, 1), mode="off"),
+    }
+    dc_rop.inputs.return_value = [nodes["/stage/matte"]]
+    render_plan = (
+        "1 [ ] /stage/beauty \t( 1 240 1 )\n"
+        "2 [ 1 ] /stage/matte \t( 1 240 1 )\n"
+        "3 [ 2 ] /out/deadline_cloud1 \t( 1 240 1 )\n"
+    )
+    exports = ["A:/shot/beauty.usd", "A:/shot/matte.usd"]
+    products = [("/Render/Products/main", "A:/shot/main", "main.$F4.exr")]
+    metadata = [
+        {"startTimeCode": 101.0, "endTimeCode": 105.0},
+        {"startTimeCode": 102.0, "endTimeCode": 102.0},
+    ]
+    headless = submitter.HoudiniSubmitter("/out/deadline_cloud1")
+    settings = submitter.HoudiniSubmitterSettings()
+    with (
+        patch.object(submitter.hou, "node", side_effect=nodes.get),
+        patch.object(submitter.hou, "frame", return_value=102),
+        patch.object(submitter.hou, "hscript", return_value=(render_plan, "")),
+        patch.object(submitter, "_ods_export_render_usd", side_effect=exports) as export,
+        patch.object(submitter, "_ods_render_products_from_usd", return_value=products),
+        patch.object(submitter, "_ods_usd_time_scale", return_value=(24.0, 24.0)),
+        patch.object(submitter, "_ods_usd_stage_metadata", side_effect=metadata),
+        patch.object(submitter, "get_queue_parameter_values_as_openjd", return_value=[]),
+    ):
+        # Reading parameter values first should still export each ROP just once.
+        values = headless.get_parameter_values(settings, [])
+        template = headless.get_job_template(settings)
+
+    assert [p["value"] for p in values if p["name"].startswith("RenderUsdFile_")] == exports
+    assert [call.args for call in export.call_args_list] == [("/stage/beauty",), ("/stage/matte",)]
+    beauty, matte = template["steps"]
+    assert beauty["parameterSpace"]["taskParameterDefinitions"][0]["range"] == "101-105:2"
+    assert matte["parameterSpace"]["taskParameterDefinitions"][0]["range"] == "102-102:1"
+    assert matte["dependencies"] == [{"dependsOn": beauty["name"]}]
+    assert "ODS: husk tasks for USD Render ROP /stage/beauty use frames 101-105:2" in (
+        capsys.readouterr().out
+    )
+
+
+def test_husk_stage_range_uses_export_extent_and_stage_increment():
+    rop = _mock_usd_render_rop((1, 240, 1), mode="stage", stage_increment=2)
+    with patch.object(submitter.hou, "node", return_value=rop):
+        assert submitter._ods_husk_frame_range(
+            "/stage/beauty", 1, {"startTimeCode": 1001.0, "endTimeCode": 1005.0}
+        ) == (1001, 1005, 2)
