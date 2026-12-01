@@ -989,9 +989,10 @@ def _ods_export_render_usd(
     Args:
         rop_path: Houdini path to the USD Render ROP to export.
         frame_range: Optional ``(start, end, increment)`` range from the Deadline Cloud
-            ROP plan. When given, ``trange`` is temporarily switched to ``1`` (normal
-            frame range) so ``rop.render(frame_range=...)`` exports those exact frames
-            even when the ROP is set to Current Frame or From Stage.
+            ROP plan. When given and the ROP is in ``From Stage`` mode, ``trange`` is
+            temporarily switched to ``1`` (normal frame range) so
+            ``rop.render(frame_range=...)`` exports those exact frames even without
+            authored stage time codes.
 
     Returns:
         The absolute path (forward slashes) of the exported ``__render__.usd``.
@@ -1107,13 +1108,20 @@ def _ods_export_render_usd(
         # then the now-empty render command fails to launch and raises OperationFailed,
         # which we swallow. This avoids the bug where rop.render() with husk_debug=1 ran
         # a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
-        if frame_range is not None and trange is not None:
-            # Put the ROP into ordinary frame-range mode while exporting an explicit
-            # plan range, matching the stock Hython adaptor (houdini_handler.py). This
-            # lets rop.render(frame_range=...) succeed even when the ROP is set to
-            # "From Stage" on a stage without authored time codes, or "Current Frame".
+        if frame_range is not None and trange is not None and trange.evalAsString() == "stage":
+            # "From Stage" ignores explicit frame ranges and fails when the stage has no
+            # authored time codes. Temporarily switch to ordinary frame-range mode (1)
+            # while exporting, matching the stock Hython adaptor (houdini_handler.py).
             saved.append(_remember(trange))
-            trange.set(1)
+            try:
+                trange.set(1)
+            except hou.PermissionError as exc:
+                raise NonValidInputError(
+                    f"USD Render ROP {rop_path} uses Render Frame Range From Stage, and its "
+                    "'trange' parameter is locked so the husk submitter cannot switch it to "
+                    "export the Deadline Cloud ROP's frame range. Unlock 'trange' or switch "
+                    "the USD Render ROP to Render Frame Range."
+                ) from exc
         if rendercommand is not None:
             saved.append(_remember(rendercommand))
             rendercommand.set("")

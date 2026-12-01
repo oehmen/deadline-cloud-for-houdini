@@ -1138,7 +1138,8 @@ def test_get_job_template_husk_fails_when_export_holds_only_the_first_frame():
         patch.object(submitter.hou, "node", return_value=None),
     ):
         with pytest.raises(
-            NonValidInputError, match="holds frames 1-1, but the Deadline Cloud ROP plan renders frames 1-5"
+            NonValidInputError,
+            match="holds frames 1-1, but the Deadline Cloud ROP plan renders frames 1-5",
         ):
             _get_job_template(dc_rop)
 
@@ -1187,6 +1188,7 @@ def test_export_render_usd_passes_frame_range_and_restores_trange(tmp_path):
     state = {"raw": "stage", "eval": 3}
     trange.rawValue.side_effect = lambda: state["raw"]
     trange.eval.side_effect = lambda: state["eval"]
+    trange.evalAsString.side_effect = lambda: state["raw"]
     trange.set.side_effect = lambda v: state.update(raw=v, eval=v)
     parms["trange"] = trange
     seen: list[tuple] = []
@@ -1340,3 +1342,59 @@ def test_headless_husk_exports_and_schedules_from_deadline_rop_plan(capsys):
     assert matte["dependencies"] == [{"dependsOn": beauty["name"]}]
     stdout = capsys.readouterr().out
     assert "resolved 2 husk step(s), 4 task(s)." in stdout
+
+
+def test_export_render_usd_leaves_non_stage_trange_untouched(tmp_path):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    trange = Mock()
+    trange.evalAsString.return_value = "off"
+    parms["trange"] = trange
+    seen_ranges: list = []
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen_ranges.append(frame_range)
+        export_dir = Path(parms["savetodirectory_directory"].eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+    ):
+        _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
+
+    assert seen_ranges == [(4, 6, 1)]
+    trange.set.assert_not_called()
+
+
+def test_export_render_usd_names_rop_when_stage_trange_is_locked(tmp_path):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    perm_error = type("PermissionError", (Exception,), {})
+    trange = Mock()
+    trange.evalAsString.return_value = "stage"
+    trange.rawValue.return_value = "stage"
+    trange.eval.return_value = 3
+    trange.set.side_effect = perm_error("locked")
+    parms["trange"] = trange
+
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "PermissionError", perm_error, create=True),
+    ):
+        with pytest.raises(NonValidInputError, match="/stage/usdrender_rop1.*locked"):
+            _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
