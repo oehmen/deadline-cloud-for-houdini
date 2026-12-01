@@ -246,6 +246,13 @@ class SubmitterPanel(QWidget):
             edit.setText(self._format_frame_value(parm.eval()))
             return
 
+        current_value = parm.eval()
+        if value == float(current_value):
+            # Ignore focus-out / Enter without a value change so default $FSTART/$FEND
+            # expressions are not accidentally cleared.
+            edit.setText(self._format_frame_value(current_value))
+            return
+
         # ROP frame parms default to expression keyframes ($FSTART/$FEND).
         # hou.Parm.set() silently leaves expressions intact unless cleared first.
         try:

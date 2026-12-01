@@ -1,4 +1,4 @@
-﻿# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 from __future__ import annotations
 
@@ -123,5 +123,19 @@ def test_on_frame_value_changed_resyncs_edit_when_parm_is_locked(monkeypatch):
 
     panel._on_frame_value_changed("f1")
 
+    assert f1.eval() == 4381.0
+    assert panel.frame_start_edit.text() == "4381"
+
+
+@pytest.mark.parametrize("unchanged_text", ["4381", "4381.0"])
+def test_on_frame_value_changed_unchanged_value_preserves_expression(monkeypatch, unchanged_text):
+    module = _load_submitter_panel_module(monkeypatch)
+    monkeypatch.setattr(module, "_is_hou_node_alive", lambda _node: True)
+    f1 = _ExpressionAwareParm(4381.0, expression="$FSTART")
+    panel, _ = _make_panel_stub(module, {"f1": f1}, (unchanged_text, "6610", "1"))
+
+    panel._on_frame_value_changed("f1")
+
+    assert f1.events == []
     assert f1.eval() == 4381.0
     assert panel.frame_start_edit.text() == "4381"
