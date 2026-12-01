@@ -77,6 +77,10 @@ about missing directories, absolute paths, and context-variable search paths.
 For LUTs beside the config, attach the individual files or move them into a
 dedicated relative LUT directory before submitting.
 
+In husk mode, the submitter discovers input attachments when it creates the job
+bundle. The Job Attachments tab can be empty before Submit even when the bundle
+will include the OCIO config and LUT directories.
+
 ### Adaptor
 
 The Houdini Adaptor implements the [OpenJD][openjd-adaptor-runtime] interface that allows render workloads to launch Houdini and feed it commands. This gives the following benefits:

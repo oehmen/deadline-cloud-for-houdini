@@ -302,6 +302,23 @@ def test_get_asset_references_returns_typed_scene_scan():
     scan.assert_called_once()
 
 
+def test_get_asset_references_without_settings_uses_session_ocio(tmp_path, monkeypatch):
+    api = submitter.HoudiniSubmitter("/out/deadline_cloud1")
+    config = tmp_path / "config.ocio"
+    monkeypatch.setenv("OCIO", str(config))
+    refs = AssetReferences(input_filenames={"/scene.hip"})
+    with (
+        mock.patch.object(submitter, "hou") as hou_mock,
+        mock.patch.object(submitter, "_get_scene_asset_references", return_value=refs),
+        mock.patch.object(submitter, "with_ocio_assets", return_value=refs) as ocio_assets,
+    ):
+        hou_mock.node.return_value = _make_rop()
+        result = api.get_asset_references(None)
+
+    ocio_assets.assert_called_once_with(refs, str(config))
+    assert result == refs
+
+
 @pytest.mark.parametrize("attachments_first", [False, True])
 def test_husk_submission_shares_one_export_and_rebuilds_for_next_job(
     tmp_path, monkeypatch, attachments_first

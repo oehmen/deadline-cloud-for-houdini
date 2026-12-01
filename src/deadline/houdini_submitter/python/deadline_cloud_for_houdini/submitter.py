@@ -390,9 +390,11 @@ class HoudiniSubmitter(BaseSubmitter):
         )
         return merged
 
-    def get_asset_references(self, settings: BaseSubmitterSettings) -> AssetReferences:
+    def get_asset_references(self, settings: Optional[BaseSubmitterSettings]) -> AssetReferences:
         """Collect attachments from the same export as the job template."""
         rop = self._require_rop()
+        if settings is None:
+            settings = HoudiniSubmitterSettings()
         houdini_settings = cast(HoudiniSubmitterSettings, settings)
         refs = _get_scene_asset_references(rop, evaluate=True).union(
             _get_evaluated_asset_references(rop, manual_only=True)

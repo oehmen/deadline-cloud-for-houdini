@@ -23,6 +23,7 @@ $repoName  = "deadline-cloud-for-houdini"
 $srcBase   = "src/deadline/houdini_submitter"
 # repo file -> path relative to $InstallRoot
 $itemsToCopy = [ordered]@{
+    "$srcBase/python/deadline_cloud_for_houdini/_ocio.py"                      = "python\deadline_cloud_for_houdini\_ocio.py"
     "$srcBase/python/deadline_cloud_for_houdini/submitter.py"                  = "python\deadline_cloud_for_houdini\submitter.py"
     "$srcBase/python/deadline_cloud_for_houdini/_assets.py"                    = "python\deadline_cloud_for_houdini\_assets.py"
     "$srcBase/python/deadline_cloud_for_houdini/hip_settings.py"               = "python\deadline_cloud_for_houdini\hip_settings.py"
