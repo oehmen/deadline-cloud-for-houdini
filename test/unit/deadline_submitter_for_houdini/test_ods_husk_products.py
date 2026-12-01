@@ -936,6 +936,7 @@ def _mock_dc_rop(separate_steps=0):
     rop = Mock()
     rop.path.return_value = "/out/deadline_cloud1"
     rop.userData.return_value = None
+    rop.inputAncestors.return_value = []
     rop.parm.side_effect = _parm
     return rop
 
@@ -1238,6 +1239,50 @@ def test_headless_husk_uses_each_render_rop_range_and_keeps_dependencies(capsys)
     assert "ODS: husk tasks for USD Render ROP /stage/beauty use frames 101-105:2" in (
         capsys.readouterr().out
     )
+
+
+def test_husk_graph_includes_a_disjoint_strict_rop_reached_through_fetch():
+    dc = _mock_dc_rop(separate_steps=1)
+    dc.type().name.return_value = "deadline_cloud"
+    regular = _mock_usd_render_rop((101, 103, 1))
+    regular.path.return_value = "/stage/regular"
+    strict = _mock_usd_render_rop((201, 203, 1), mode="on")
+    strict.__class__ = submitter.hou.RopNode
+    strict.path.return_value = "/stage/strict"
+    strict.inputAncestors.return_value = []
+    fetch = Mock()
+    fetch.path.return_value = "/out/fetch"
+    fetch.type().nameWithCategory.return_value = "Driver/fetch"
+    fetch.parm("source").eval.return_value = strict.path()
+    fetch.node.return_value = strict
+    dc.inputAncestors.return_value = [regular, fetch]
+    dc.inputs.return_value = [fetch]
+    nodes = {node.path(): node for node in (dc, regular, strict)}
+
+    plans = {
+        "render -p -c -F /out/deadline_cloud1": (
+            "1 [ ] /stage/regular \t( 100 120 1 )\n"
+            "2 [ 1 ] /out/deadline_cloud1 \t( 100 120 1 )\n"
+        ),
+        "render -p -c -F -f 201 203 -i 1 /out/deadline_cloud1": (
+            "1 [ ] /stage/regular \t( 201 203 1 )\n"
+            "2 [ 1 ] /stage/strict \t( 201 203 1 )\n"
+            "3 [ 2 ] /out/deadline_cloud1 \t( 201 203 1 )\n"
+        ),
+    }
+    with (
+        patch.object(submitter.hou, "node", side_effect=nodes.get),
+        patch.object(submitter.hou, "hscript", side_effect=lambda cmd: (plans[cmd], "")),
+    ):
+        hython_steps = submitter._get_steps(dc, 1)
+        husk_steps = submitter._get_steps(dc, 1, include_frame_range=False)
+
+    assert [(step["rop"], step["start"], step["end"]) for step in hython_steps] == [
+        ("/stage/regular", 100, 120)
+    ]
+    assert [step["rop"] for step in husk_steps] == ["/stage/regular", "/stage/strict"]
+    assert husk_steps[1]["dependency_names"] == [husk_steps[0]["name"]]
+    assert all("start" not in step for step in husk_steps)
 
 
 def test_husk_stage_range_uses_export_extent_and_stage_increment():

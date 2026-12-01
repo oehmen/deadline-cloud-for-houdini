@@ -498,6 +498,49 @@ def _get_wedge_steps(rop: hou.Node, *, include_frame_range: bool = True):
     return wedged_steps
 
 
+def _ods_husk_graph_bounds(rop: hou.Node) -> Optional[tuple[int, int]]:
+    """Find a planning window that includes connected strict ROP ranges.
+
+    Args:
+        rop: Root of the render graph to inspect.
+
+    Returns:
+        Bounds for the HScript graph query, or None if no strict ranges are set.
+    """
+    pending = [rop]
+    visited: set[str] = set()
+    bounds: list[float] = []
+    while pending:
+        root = pending.pop()
+        if root.path() in visited:
+            continue
+        for node in (
+            root,
+            *root.inputAncestors(include_ref_inputs=False, follow_subnets=True),
+        ):
+            path = node.path()
+            if path in visited:
+                continue
+            visited.add(path)
+
+            # Fetch links cross ROP networks and are not ordinary input wires.
+            target = _follow_fetch_nodes(node)
+            if target != node:
+                pending.append(target)
+            if not isinstance(node, hou.RopNode):
+                continue
+            mode = node.parm("trange")
+            frames = node.parmTuple("f")
+            if mode is not None and mode.evalAsString() == "on" and frames is not None:
+                start, end = frames.eval()[:2]
+                if math.isfinite(start) and math.isfinite(end):
+                    bounds.extend((start, end))
+
+    if bounds:
+        return math.floor(min(bounds)), math.ceil(max(bounds))
+    return None
+
+
 def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
     """
     Parse hscript render command output to steps
@@ -508,8 +551,15 @@ def _get_rop_steps(rop: hou.Node, *, include_frame_range: bool = True):
     <<id>> [ <<dependencies>> ] <<node>> ( <<frames>> )
     ```
     """
-    cmd = f"render -p -c -F {rop.path()}"
-    out, err = hou.hscript(cmd)
+    cmd = "render -p -c -F"
+    if not include_frame_range:
+        # Houdini omits strict ROPs outside the requested window entirely.
+        # Expand this graph query so those steps can supply their own husk task ranges.
+        bounds = _ods_husk_graph_bounds(rop)
+        if bounds is not None:
+            start, end = bounds
+            cmd += f" -f {start} {end} -i 1"
+    out, err = hou.hscript(f"{cmd} {rop.path()}")
     # hscript emits non-fatal warnings on stderr (e.g. a transient
     # "Local variable 'pdg_input' not found." on the first render evaluation) while still
     # returning a valid step list in `out`. Treat stderr as informational and judge success by
