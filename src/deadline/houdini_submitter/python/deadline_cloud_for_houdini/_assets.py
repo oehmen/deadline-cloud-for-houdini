@@ -484,6 +484,32 @@ def _get_usd_output_directories(usd_path: str) -> set[str]:
     return output_directories
 
 
+# Where Houdini keeps the procedural scripts that USD prims name with a bare file name.
+_HOUDINI_PROCEDURALS_DIR = os.path.join("houdini", "husdplugins", "houdiniprocedurals")
+
+
+def _is_houdini_shipped_procedural(asset_path: str) -> bool:
+    """Return whether *asset_path* is a procedural script that ships with Houdini.
+
+    A prim's ``houdini:procedural:path`` can be a bare file name such as ``invokegraph.py`` (the
+    hair and crowd procedurals use it). USD's resolver cannot resolve it, so
+    ``UsdUtils.ComputeAllDependencies`` reports it as unresolved. Houdini does not use the
+    resolver for it: husk searches ``husdplugins/houdiniprocedurals`` on its plugin path (see
+    ``husd/runprocedurals.py`` in the Houdini install), so the render finds it on the worker
+    through its own Houdini. It is not a job dependency.
+
+    Only a bare name that exists in this Houdini's own install counts. A studio procedural of
+    the same kind (found through ``HOUDINI_HUSDPLUGINS_PATH``) may not exist on the worker, so
+    it keeps its warning.
+    """
+    if not asset_path or any(char in asset_path for char in "/\\:<>"):
+        return False
+    hfs = os.environ.get("HFS", "")
+    if not hfs:
+        return False
+    return os.path.isfile(os.path.join(hfs, _HOUDINI_PROCEDURALS_DIR, asset_path))
+
+
 def _get_usd_asset_references(
     usd_file_paths: set[str],
     *,
@@ -504,7 +530,8 @@ def _get_usd_asset_references(
         visited: Optional set of normalized case-folded USD paths already traversed.
 
     Returns:
-        A tuple of (input_files, output_directories, unresolved_paths).
+        A tuple of (input_files, output_directories, unresolved_paths). Procedural scripts that
+        ship with Houdini are not reported as unresolved (see ``_is_houdini_shipped_procedural``).
     """
     input_files: set[str] = set()
     output_directories: set[str] = set()
@@ -528,7 +555,9 @@ def _get_usd_asset_references(
 
         for asset in assets:
             input_files.add(_ods_unc_to_drive(os.path.normpath(os.path.join(usd_dir, asset))))
-        all_unresolved.extend(unresolved)
+        all_unresolved.extend(
+            path for path in unresolved if not _is_houdini_shipped_procedural(path)
+        )
         if include_outputs:
             output_directories.update(_get_usd_output_directories(usd_path))
 
