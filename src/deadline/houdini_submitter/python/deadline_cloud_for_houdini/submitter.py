@@ -682,23 +682,37 @@ def write_ui_settings_to_node(node: hou.Node, settings: HoudiniSubmitterUISettin
     managed directly by the panel's frame controls, and ``settings`` only carries default values
     for them, so writing them would clobber the user's frame selection.
     """
-    node.parm("name").set(settings.name)
-    node.parm("description").set(settings.description)
+    _set_parm_if_changed(node.parm("name"), settings.name)
+    _set_parm_if_changed(node.parm("description"), settings.description)
 
-    node.parm("priority").set(settings.priority)
-    node.parm("initial_status").set(settings.initial_status)
-    node.parm("failed_tasks_limit").set(settings.max_failed_tasks_count)
-    node.parm("task_retry_limit").set(settings.max_retries_per_task)
+    _set_parm_if_changed(node.parm("priority"), settings.priority)
+    _set_parm_if_changed(node.parm("initial_status"), settings.initial_status)
+    _set_parm_if_changed(node.parm("failed_tasks_limit"), settings.max_failed_tasks_count)
+    _set_parm_if_changed(node.parm("task_retry_limit"), settings.max_retries_per_task)
 
-    node.parm("separate_steps").set(int(settings.separate_steps))
+    _set_parm_if_changed(node.parm("separate_steps"), int(settings.separate_steps))
     if node.parm("ods_use_husk"):
-        node.parm("ods_use_husk").set(int(settings.ods_use_husk))
-    node.parm("auto_unlock_rops").set(int(settings.auto_unlock_rops))
-    node.parm("auto_parse_hip").set(int(settings.auto_parse_hip))
-    node.parm("auto_save_hip").set(int(settings.auto_save_hip))
+        _set_parm_if_changed(node.parm("ods_use_husk"), int(settings.ods_use_husk))
+    _set_parm_if_changed(node.parm("auto_unlock_rops"), int(settings.auto_unlock_rops))
+    _set_parm_if_changed(node.parm("auto_parse_hip"), int(settings.auto_parse_hip))
+    _set_parm_if_changed(node.parm("auto_save_hip"), int(settings.auto_save_hip))
 
-    node.parm("include_adaptor_wheels").set(int(settings.include_adaptor_wheels))
-    node.parm("adaptor_wheels").set(settings.adaptor_wheels_dir or "")
+    _set_parm_if_changed(node.parm("include_adaptor_wheels"), int(settings.include_adaptor_wheels))
+    _set_parm_if_changed(node.parm("adaptor_wheels"), settings.adaptor_wheels_dir or "")
+
+
+def _set_parm_if_changed(parm: hou.Parm, value: Any) -> None:
+    """Set *parm* unless it already evaluates to *value*.
+
+    ``Parm.set`` replaces an expression or variable with the literal result, so writing back
+    an unchanged ``$HIPNAME`` job name turned it into a fixed string and counted as a scene edit.
+    """
+    try:
+        if parm.eval() == value:
+            return
+    except Exception:
+        pass  # Unreadable value, for example a broken expression: overwrite it as before.
+    parm.set(value)
 
 
 def _follow_fetch_nodes(node: hou.Node) -> hou.Node:

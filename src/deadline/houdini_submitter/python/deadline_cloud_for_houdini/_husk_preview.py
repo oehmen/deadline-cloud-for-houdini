@@ -80,7 +80,11 @@ class HuskExportPreview:
             # Global Solaris context options can change the cook without a node edit.
             hou.addContextOptionChangeCallback(self.invalidate)
             self._watching_context_options = True
-        except (OSError, hou.Error):
+        except Exception as exc:
+            # Not being able to watch the scene only costs the reuse. The scan result stays on
+            # screen, and the bundle build exports again. This includes a Houdini build that
+            # lacks one of the callback APIs above.
+            print(f"ODS: could not watch the scene, so the scanned USD will not be reused: {exc}")
             self.clear()
             return
         self._exports = exports
@@ -160,12 +164,20 @@ class HuskExportPreview:
         self._exports = {}
         self._stamps = {}
         self._context = ()
+        # Houdini raises hou.OperationFailed when a callback is no longer registered. This runs
+        # from take_exports(), so a failure here must not abort the bundle build.
         if self._watching_context_options:
-            hou.removeContextOptionChangeCallback(self.invalidate)
             self._watching_context_options = False
+            try:
+                hou.removeContextOptionChangeCallback(self.invalidate)
+            except hou.Error:
+                pass
         if self._watching_hip:
-            hou.hipFile.removeEventCallback(self._hip_changed)
             self._watching_hip = False
+            try:
+                hou.hipFile.removeEventCallback(self._hip_changed)
+            except hou.Error:
+                pass
         for node in self._nodes:
             try:
                 node.removeEventCallback(self._events, self._scene_edited)

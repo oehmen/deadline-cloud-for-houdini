@@ -106,6 +106,34 @@ def test_global_solaris_context_edit_rejects_preview_and_removes_callback(watche
     assert _husk_preview.hou.contextOptionChangeCallbacks() == ()
 
 
+def test_take_exports_survives_callbacks_houdini_no_longer_has(watched_preview):
+    """Houdini raises when a callback is not registered. That must not abort the bundle build."""
+    preview, exports, rop, other, _parm, _file, stale = watched_preview
+    hou = _husk_preview.hou
+    hou.removeContextOptionChangeCallback = Mock(side_effect=hou.Error("not registered"))
+    hou.hipFile.removeEventCallback.side_effect = hou.Error("not registered")
+
+    assert preview.take_exports(rop) == exports
+
+    hou.removeContextOptionChangeCallback.assert_called_once()
+    other.removeEventCallback.assert_called_once()
+    stale.assert_not_called()
+
+
+def test_watch_without_a_callback_api_keeps_no_preview_and_no_callbacks(watched_preview):
+    """An older Houdini may lack an API. The scan must still finish, without reuse."""
+    preview, exports, rop, other, _parm, _file, stale = watched_preview
+    del _husk_preview.hou.addContextOptionChangeCallback
+
+    preview.watch(rop, exports)
+
+    assert preview.take_exports(rop) == {}
+    stale.assert_not_called()
+    # Once when watch() cleared the earlier preview, once when it gave up.
+    assert other.removeEventCallback.call_count == 2
+    assert _husk_preview.hou.hipFile.removeEventCallback.call_count == 2
+
+
 def test_scan_uses_exported_inputs_and_reports_usd_and_ocio_warnings(monkeypatch, tmp_path):
     step = {"name": "beauty", "rop": "/stage/render", "start": 2, "end": 8, "step": 3}
     rop = Mock()
