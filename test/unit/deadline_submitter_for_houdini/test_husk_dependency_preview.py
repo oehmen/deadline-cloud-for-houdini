@@ -1,0 +1,121 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+from contextlib import nullcontext
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from deadline.client.job_bundle.submission import AssetReferences
+from deadline.houdini_submitter.python.deadline_cloud_for_houdini import _husk_preview, submitter
+
+
+@pytest.fixture
+def watched_preview(monkeypatch, tmp_path):
+    """Track a render ROP and an unrelated node that Solaris can reference."""
+    root, rop, other = Mock(), Mock(), Mock()
+    root.allSubChildren.return_value = (rop, other)
+    rop.sessionId.return_value = 1
+    parm = Mock()
+    parm.name.return_value = "separate_steps"
+    parm.rawValue.return_value = "0"
+    parm.keyframes.return_value = ()
+    rop.parms.return_value = [parm]
+
+    hip = Mock()
+    hip.path.return_value = "/project/scene.hip"
+    fake_hou = SimpleNamespace(
+        node=Mock(return_value=root),
+        OpNode=Mock,
+        hipFile=hip,
+        nodeEventType=Mock(),
+        getenv=Mock(return_value="/project"),
+        time=Mock(return_value=1.0),
+        fps=Mock(return_value=24.0),
+        playbar=SimpleNamespace(frameRange=lambda: (1, 100)),
+        takes=SimpleNamespace(currentTake=lambda: SimpleNamespace(name=lambda: "main")),
+        Error=RuntimeError,
+    )
+    monkeypatch.setattr(_husk_preview, "hou", fake_hou)
+
+    file = tmp_path / "__render__.usd"
+    file.write_bytes(b"render USD")
+    exports = {("beauty", "/stage/render", (1, 3, 2)): file.as_posix()}
+    stale = Mock()
+    preview = _husk_preview.HuskExportPreview(stale)
+    preview.watch(rop, exports)
+    yield preview, exports, rop, other, parm, file, stale
+    preview.clear()
+
+
+def test_unchanged_preview_is_consumed_once_after_settings_write(watched_preview):
+    preview, exports, rop, other, _parm, _file, stale = watched_preview
+    events, callback = rop.addEventCallback.call_args.args
+    event = _husk_preview.hou.nodeEventType.ParmTupleChanged
+
+    preview.persist_settings(rop, lambda: callback(node=rop, event_type=event))
+
+    assert preview.take_exports(rop) == exports
+    assert preview.take_exports(rop) == {}
+    other.removeEventCallback.assert_called_once_with(events, callback)
+    _husk_preview.hou.hipFile.removeEventCallback.assert_called_once()
+    stale.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["scene_edit", "settings", "frame", "file", "node"])
+def test_preview_rejects_stale_exports(change, watched_preview):
+    preview, _exports, rop, other, parm, file, stale = watched_preview
+    if change == "scene_edit":
+        _, callback = other.addEventCallback.call_args.args
+        callback(node=other, event_type=_husk_preview.hou.nodeEventType.ParmTupleChanged)
+    elif change == "settings":
+        preview.persist_settings(rop, lambda: setattr(parm.rawValue, "return_value", "1"))
+    elif change == "frame":
+        _husk_preview.hou.time.return_value = 2.0
+    elif change == "file":
+        file.unlink()
+    else:
+        rop.sessionId.return_value = 2
+
+    assert preview.take_exports(rop) == {}
+    stale.assert_called_once()
+
+
+def test_scan_uses_exported_inputs_and_reports_usd_and_ocio_warnings(monkeypatch, tmp_path):
+    step = {"name": "beauty", "rop": "/stage/render", "start": 2, "end": 8, "step": 3}
+    rop = Mock()
+    usd = tmp_path / "__render__.usd"
+    texture = tmp_path / "texture.exr"
+    ocio = tmp_path / "config.ocio"
+    lut_dir = tmp_path / "luts"
+    lut_dir.mkdir()
+    for path in (usd, texture, ocio):
+        path.touch()
+    step_plan = Mock(return_value=[step])
+    export = Mock(return_value=(usd.as_posix(), {}))
+    dependencies = Mock(return_value=({str(texture)}, set(), ["missing.usd"]))
+    ocio_config = SimpleNamespace(getSearchPaths=lambda: ["luts", "missing-luts"])
+    fake_ocio = SimpleNamespace(Config=SimpleNamespace(CreateFromFile=lambda _path: ocio_config))
+    monkeypatch.setitem(sys.modules, "PyOpenColorIO", fake_ocio)
+    monkeypatch.setattr(submitter, "_get_steps", step_plan)
+    monkeypatch.setattr(submitter, "_export_husk_step", export)
+    monkeypatch.setattr(submitter, "_get_usd_asset_references", dependencies)
+    monkeypatch.setattr(
+        submitter, "_get_scene_asset_references", Mock(return_value=AssetReferences())
+    )
+    monkeypatch.setattr(submitter, "session_ocio_config", lambda: str(ocio))
+    monkeypatch.setattr(
+        submitter.hou, "undos", SimpleNamespace(disabler=nullcontext), raising=False
+    )
+
+    refs, warnings, exports = submitter._scan_husk_dependencies(rop, True)
+
+    step_plan.assert_called_once_with(rop, True)
+    export.assert_called_once_with(step)
+    dependencies.assert_called_once_with({usd.as_posix()}, include_outputs=False)
+    assert refs.input_filenames == {usd.as_posix(), str(texture), str(ocio)}
+    assert refs.input_directories == {str(lut_dir)}
+    assert "missing.usd" in warnings[0]
+    assert "missing-luts" in warnings[1]
+    assert exports == {("beauty", "/stage/render", (2, 8, 3)): usd.as_posix()}

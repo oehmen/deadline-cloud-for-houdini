@@ -1010,7 +1010,8 @@ def test_get_job_template_husk_multi_product_wires_time_scale_and_stage_metadata
     assert "colorConfiguration = @ocio://default@" in layer["data"]
 
 
-def test_get_job_template_husk_single_product_uses_o_without_override_layer():
+@pytest.mark.parametrize("preview_matches_plan", [True, False])
+def test_get_job_template_husk_single_product_uses_o_without_override_layer(preview_matches_plan):
     dc_rop = _mock_dc_rop()
     step_node = {
         "rop": "/stage/beauty",
@@ -1026,13 +1027,26 @@ def test_get_job_template_husk_single_product_uses_o_without_override_layer():
         patch.object(submitter, "_get_steps", return_value=[step_node]),
         patch.object(
             submitter, "_ods_export_render_usd", return_value="A:/shot/_ods_husk_export/r.usd"
-        ),
+        ) as export,
         patch.object(submitter, "_ods_render_products_from_usd", return_value=products),
         patch.object(submitter, "_ods_usd_time_scale", return_value=(30.0, 30.0)),
         patch.object(submitter, "_ods_usd_stage_metadata", return_value={"metersPerUnit": 1.0}),
         patch.object(submitter.hou, "node", return_value=None),
     ):
-        template = _get_job_template(dc_rop)
+        frames = (1001, 1002 if preview_matches_plan else 1003, 1)
+        key = (NODE["name"], NODE["rop"], frames)
+        preview_path = "A:/shot/_ods_husk_export/preview.usd"
+        values = []
+        template = _get_job_template(
+            dc_rop, husk_parameter_values=values, husk_exports={key: preview_path}
+        )
+
+    if preview_matches_plan:
+        export.assert_not_called()
+        assert values[0]["value"] == preview_path
+    else:
+        export.assert_called_once_with(NODE["rop"], frame_range=(1001, 1002, 1))
+        assert values[0]["value"] == export.return_value
 
     step = template["steps"][0]
     assert [f["name"] for f in step["script"]["embeddedFiles"]] == ["OdsHuskRun"]

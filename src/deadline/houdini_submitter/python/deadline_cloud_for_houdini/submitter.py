@@ -53,6 +53,7 @@ from ._assets import (
     _IGNORE_REF_PARMS as IGNORE_REF_PARMS,  # noqa
     _IGNORE_REF_VALUES as IGNORE_REF_VALUES,  # noqa
 )
+from ._husk_preview import HuskExportKey, HuskExportPreview
 from ._ocio import (
     OCIO_CONFIG_PARAMETER,
     add_ocio_job_environment,
@@ -257,7 +258,11 @@ class HoudiniSubmitter(BaseSubmitter):
         )
 
     def _get_husk_submission(
-        self, rop: hou.Node, settings: HoudiniSubmitterSettings
+        self,
+        rop: hou.Node,
+        settings: HoudiniSubmitterSettings,
+        *,
+        husk_exports: Optional[dict[HuskExportKey, str]] = None,
     ) -> _HuskSubmission:
         """Share a USD export across all reads of this submission's settings.
 
@@ -268,7 +273,12 @@ class HoudiniSubmitter(BaseSubmitter):
         if submission is None or submission.rop_id != rop_id:
             settings._husk_submission = None
             parameter_values: list[dict[str, Any]] = []
-            template = _get_job_template(rop, husk_parameter_values=parameter_values)
+            if husk_exports:
+                template = _get_job_template(
+                    rop, husk_parameter_values=parameter_values, husk_exports=husk_exports
+                )
+            else:
+                template = _get_job_template(rop, husk_parameter_values=parameter_values)
             submission = _HuskSubmission(rop_id, template, parameter_values)
             settings._husk_submission = submission
         return submission
@@ -801,6 +811,7 @@ def _get_job_template(
     host_requirements: Optional[Dict[str, Any]] = None,
     *,
     husk_parameter_values: Optional[list[dict[str, Any]]] = None,
+    husk_exports: Optional[dict[HuskExportKey, str]] = None,
 ) -> dict[str, Any]:
     separate_steps = rop.parm("separate_steps").eval()
     rop_steps = _get_steps(rop, separate_steps)
@@ -835,15 +846,13 @@ def _get_job_template(
             f"resolved {len(rop_steps)} husk step(s), {total_tasks} task(s)."
         )
         for node in rop_steps:
-            frame_range = (int(node["start"]), int(node["end"]), int(node["step"]))
-            step_tasks = _ods_step_task_count(node)
-            print(
-                f"ODS: exporting USD Render ROP {node['rop']} for frames "
-                f"{frame_range[0]}-{frame_range[1]}:{frame_range[2]} ({step_tasks} task(s))."
-            )
-            export_started = time.monotonic()
-            usd_path = _ods_export_render_usd(node["rop"], frame_range=frame_range)
-            export_seconds = time.monotonic() - export_started
+            export_key = _husk_export_key(node)
+            if husk_exports and export_key in husk_exports:
+                usd_path = husk_exports[export_key]
+                stage_metadata = _ods_usd_stage_metadata(usd_path)
+                print(f"ODS: reusing scanned husk USD for {node['rop']}.")
+            else:
+                usd_path, stage_metadata = _export_husk_step(node)
             safe = re.sub(r"[^A-Za-z0-9_]", "_", node["name"])
             usd_param = "RenderUsdFile_{}".format(safe)
             outdir_param = "OutputDir_{}".format(safe)
@@ -860,9 +869,6 @@ def _get_job_template(
                 usd_path, _ods_rendersettings_path(node["rop"])
             )
             time_scale = _ods_usd_time_scale(usd_path)
-            stage_metadata = _ods_usd_stage_metadata(usd_path)
-            _ods_check_export_frame_range(node, usd_path, stage_metadata)
-            print(_ods_export_cost_message(stage_metadata, export_seconds))
             dir_params, output_products = _ods_product_dir_params(outdir_param, products)
             for product_dir, param_name in dir_params.items():
                 parameter_definitions.append(
@@ -928,6 +934,27 @@ def _get_job_template(
                 job_template["jobEnvironments"].append(override_environment["environment"])
 
     return job_template
+
+
+def _husk_export_key(step: dict[str, Any]) -> HuskExportKey:
+    return step["name"], step["rop"], (int(step["start"]), int(step["end"]), int(step["step"]))
+
+
+def _export_husk_step(step: dict[str, Any]):
+    """Export and validate the same per-step USD for preview and bundle creation."""
+    _, rop_path, frame_range = _husk_export_key(step)
+    task_count = _ods_step_task_count(step)
+    print(
+        f"ODS: exporting USD Render ROP {rop_path} for frames "
+        f"{frame_range[0]}-{frame_range[1]}:{frame_range[2]} ({task_count} task(s))."
+    )
+    started = time.monotonic()
+    usd_path = _ods_export_render_usd(rop_path, frame_range=frame_range)
+    duration = time.monotonic() - started
+    metadata = _ods_usd_stage_metadata(usd_path)
+    _ods_check_export_frame_range(step, usd_path, metadata)
+    print(_ods_export_cost_message(metadata, duration))
+    return usd_path, metadata
 
 
 def _load_adaptor_override_environment() -> dict[str, Any]:
@@ -2095,6 +2122,11 @@ def _ods_add_husk_export_dependencies(
         if str(p.get("name", "")).startswith("RenderUsdFile_")
         and str(p.get("value", "")).lower().endswith(_ODS_USD_EXTS)
     }
+    return _add_husk_usd_dependencies(usd_paths, asset_references)
+
+
+def _add_husk_usd_dependencies(usd_paths: set[str], asset_references: AssetReferences) -> list[str]:
+    """Use the session's USD resolver for both the preview and actual attachments."""
     if not usd_paths:
         raise NonValidInputError("Husk job has no exported render USD.")
 
@@ -2125,11 +2157,35 @@ def _ods_add_husk_export_dependencies(
 _ODS_USD_EXTS = (".usd", ".usda", ".usdc", ".usdz")
 
 
+def _scan_husk_dependencies(
+    rop: hou.Node, separate_steps: bool
+) -> tuple[AssetReferences, list[str], dict[HuskExportKey, str]]:
+    """Preview the generated USD, its resolved dependencies, and session OCIO assets."""
+    steps = _get_steps(rop, separate_steps)
+    if not steps:
+        raise NonValidInputError(_ods_describe_empty_steps(rop))
+
+    exports = {}
+    with hou.undos.disabler():
+        for step in steps:
+            path, _metadata = _export_husk_step(step)
+            exports[_husk_export_key(step)] = path
+    paths = set(exports.values())
+    refs = _get_scene_asset_references(rop, evaluate=True, use_husk=True)
+    warnings = _add_husk_usd_dependencies(paths, refs)
+    # The root render USD is a PATH parameter in the bundle and is also uploaded.
+    refs.input_filenames.update(paths)
+    refs = with_ocio_assets(refs, session_ocio_config(), warnings=warnings)
+    return refs, warnings, exports
+
+
 def _create_job_bundle(
     rop_node: hou.Node,
     job_bundle_dir: str,
     asset_references: AssetReferences,
     host_requirements: Optional[Dict[str, Any]] = None,
+    *,
+    husk_exports: Optional[dict[HuskExportKey, str]] = None,
 ) -> list[str]:
     """Write the job bundle and return any attachment warnings."""
     # Drive the unified HoudiniSubmitter engine so the GUI submit/export path
@@ -2141,6 +2197,8 @@ def _create_job_bundle(
     # OCIO dependencies. The dialog already scanned the scene when it opened.
     submitter = HoudiniSubmitter(rop_node.path())
     settings = submitter.get_settings(scan_assets=False)
+    if husk_exports and _ods_use_husk(rop_node):
+        submitter._get_husk_submission(rop_node, settings, husk_exports=husk_exports)
     job_template = submitter.get_job_template(settings, host_requirements)
     parameter_values = submitter.get_parameter_values(settings, [])
 
@@ -2527,6 +2585,15 @@ def _refresh_bundle_asset_references(
                     f"Could not collect attachments after switching render mode: {exc}"
                 ) from exc
             print(f"Warning: could not refresh scene asset references on bundle creation: {exc}")
+            if use_husk and isinstance(
+                getattr(widget, "_ods_husk_preview", None), HuskExportPreview
+            ):
+                # The dialog may still show an earlier preview. The bundle will
+                # discover its inputs from the live export, plus these manual additions.
+                asset_references.input_filenames = set(user_attachments.input_filenames)
+                asset_references.input_directories = set(user_attachments.input_directories)
+                asset_references.output_directories = set(user_attachments.output_directories)
+                asset_references.referenced_paths = set(user_attachments.referenced_paths)
         else:
             merged = fresh_auto.union(user_attachments)
             asset_references.input_filenames = set(merged.input_filenames)
@@ -2599,11 +2666,22 @@ def _make_create_bundle_callback(rop_node):
         _refresh_bundle_asset_references(
             live_node, asset_references, widget=widget, use_husk=use_husk
         )
-        write_ui_settings_to_node(live_node, settings)
-        set_queue_parameter_values_from_openjd(live_node, queue_parameters)
-        _ods_store_host_requirements(live_node, host_requirements)
+
+        def _persist_settings() -> None:
+            write_ui_settings_to_node(live_node, settings)
+            set_queue_parameter_values_from_openjd(live_node, queue_parameters)
+            _ods_store_host_requirements(live_node, host_requirements)
+
+        preview = getattr(widget, "_ods_husk_preview", None)
+        exports = {}
+        if isinstance(preview, HuskExportPreview) and use_husk:
+            preview.persist_settings(live_node, _persist_settings)
+            exports = preview.take_exports(live_node)
+        else:
+            _persist_settings()
+        export_options = {"husk_exports": exports} if exports else {}
         warnings = _create_job_bundle(
-            live_node, job_bundle_dir, asset_references, host_requirements
+            live_node, job_bundle_dir, asset_references, host_requirements, **export_options
         )
         if warnings:
             _show_job_bundle_warnings(widget, warnings)
@@ -2627,9 +2705,12 @@ def _ods_store_host_requirements(
     removed and the next dialog opens in that default mode as well.
     """
     try:
+        stored = node.userData(_ODS_HOST_REQUIREMENTS_USERDATA)
         if host_requirements:
-            node.setUserData(_ODS_HOST_REQUIREMENTS_USERDATA, json.dumps(host_requirements))
-        elif node.userData(_ODS_HOST_REQUIREMENTS_USERDATA) is not None:
+            encoded = json.dumps(host_requirements)
+            if stored != encoded:
+                node.setUserData(_ODS_HOST_REQUIREMENTS_USERDATA, encoded)
+        elif stored is not None:
             node.destroyUserData(_ODS_HOST_REQUIREMENTS_USERDATA)
     except Exception as exc:  # never block a submit over this
         print(f"ODS: could not store host requirements on {node.path()}: {exc}")
@@ -2736,6 +2817,79 @@ def _install_pre_submission_gate(dialog, node) -> None:
     # connected slot (a known binding gotcha where connections to bare Python closures can silently
     # drop once the local goes out of scope).
     dialog._deadline_guarded_submit = _guarded_submit  # type: ignore[attr-defined]
+
+
+def _install_husk_dependency_scan(dialog, node: hou.Node) -> None:
+    """Add the explicit scan to the Job Attachments tab of both Houdini entry points."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton
+
+    settings = dialog.job_settings
+    attachments = dialog.job_attachments
+    button = QPushButton("Scan USD dependencies", attachments)
+    button.setAutoDefault(False)
+    button.setToolTip("Export the selected USD Render ROPs to find the files this job needs.")
+    stale = QLabel("The scene changed. Scan again to refresh the inputs.", attachments)
+    stale.hide()
+    controls = QHBoxLayout()
+    controls.addWidget(button)
+    controls.addWidget(stale)
+    controls.addStretch()
+    attachments.layout().insertLayout(0, controls)
+
+    preview = HuskExportPreview(stale.show)
+    dialog._ods_husk_preview = preview
+
+    def _reset() -> None:
+        preview.clear()
+        stale.hide()
+
+    dialog._ods_reset_husk_preview = _reset
+    dialog.destroyed.connect(lambda *_args: preview.clear())
+    dialog.finished.connect(lambda *_args: preview.clear())
+
+    def _mode_changed(use_husk: bool) -> None:
+        _reset()
+        button.setVisible(use_husk)
+
+    def _scan() -> None:
+        if not settings.ods_use_husk_check.isChecked():
+            return
+        preview.invalidate()
+        preview.clear()
+        button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            live_node = _resolve_live_rop_node(
+                node, last_known_path=_safe_node_path(node), dialog=dialog
+            )
+            refs, warnings, exports = _scan_husk_dependencies(
+                live_node, settings.separate_step_check.isChecked()
+            )
+            # refresh_ui removes overlaps from the manual list. Keep manual entries
+            # visible so they survive a rescan or a change of render mode.
+            refs.input_filenames.difference_update(attachments.attachments.input_filenames)
+            refs.input_directories.difference_update(attachments.attachments.input_directories)
+            refs.output_directories.difference_update(attachments.attachments.output_directories)
+            attachments.refresh_ui(refs, None)
+            attachments.input_files_controls.show_auto_detected.setChecked(True)
+            attachments.input_directories_controls.show_auto_detected.setChecked(True)
+            stale.hide()
+            preview.watch(live_node, exports)
+        except Exception as exc:
+            hou.ui.displayMessage(
+                str(exc), title="Scan USD dependencies", severity=hou.severityType.Warning
+            )
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            button.setEnabled(True)
+        _show_job_bundle_warnings(dialog, warnings)
+
+    button.clicked.connect(_scan)
+    settings.ods_use_husk_check.toggled.connect(_mode_changed)
+    settings.separate_step_check.toggled.connect(preview.invalidate)
+    _mode_changed(settings.ods_use_husk_check.isChecked())
 
 
 def _install_queue_parameter_sync(dialog, node: hou.Node) -> None:
@@ -3002,6 +3156,7 @@ def submit_callback(kwargs):
         # Run the pre-submission checks when Submit is clicked, before the dialog opens its modal
         # progress dialog (which would otherwise hide the hou.ui.displayMessage prompts).
         _install_pre_submission_gate(dialog, node)
+        _install_husk_dependency_scan(dialog, node)
         _install_queue_parameter_sync(dialog, node)
         dialog.exec_()
     except Exception as exc:
