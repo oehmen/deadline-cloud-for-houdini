@@ -15,6 +15,7 @@ from deadline.houdini_submitter.python.deadline_cloud_for_houdini._assets import
     _get_usd_output_directories,
     _glob_from_two_evaluations,
     _houdini_time_vars_to_glob,
+    _is_houdini_shipped_procedural,
     _parse_files,
 )
 from deadline.client.job_bundle.submission import AssetReferences
@@ -633,6 +634,72 @@ class TestGetUsdAssetReferences:
             "/scene/shared.usda",
             os.path.normpath("/scene/tex.exr"),
         }
+
+
+@pytest.fixture
+def houdini_install(tmp_path, monkeypatch):
+    """A fake Houdini install whose husdplugins/houdiniprocedurals holds invokegraph.py."""
+    procedurals = tmp_path / "hfs" / "houdini" / "husdplugins" / "houdiniprocedurals"
+    (procedurals / "sub").mkdir(parents=True)
+    (procedurals / "invokegraph.py").write_text("# shipped with Houdini")
+    (procedurals / "sub" / "invokegraph.py").write_text("# nested, not a bare name")
+    monkeypatch.setenv("HFS", str(tmp_path / "hfs"))
+    return procedurals
+
+
+class TestIsHoudiniShippedProcedural:
+    """Tests for _is_houdini_shipped_procedural()"""
+
+    def test_bare_name_in_the_houdini_install(self, houdini_install):
+        assert _is_houdini_shipped_procedural("invokegraph.py")
+
+    def test_bare_name_missing_from_the_houdini_install(self, houdini_install):
+        assert not _is_houdini_shipped_procedural("studio_procedural.py")
+
+    @pytest.mark.parametrize(
+        "asset_path",
+        [
+            "sub/invokegraph.py",
+            "sub\\invokegraph.py",
+            "../houdiniprocedurals/invokegraph.py",
+            "/abs/invokegraph.py",
+            "C:/invokegraph.py",
+            "ocio://invokegraph.py",
+            "<LATEST>invokegraph.py",
+            "",
+        ],
+    )
+    def test_only_a_bare_name_counts(self, houdini_install, asset_path):
+        assert not _is_houdini_shipped_procedural(asset_path)
+
+    def test_without_a_houdini_install_directory(self, houdini_install, monkeypatch):
+        monkeypatch.delenv("HFS")
+        assert not _is_houdini_shipped_procedural("invokegraph.py")
+
+
+class TestUnresolvedHoudiniProcedurals:
+    """_get_usd_asset_references() must not warn about scripts that Houdini itself provides."""
+
+    @mock.patch(
+        "deadline.houdini_submitter.python.deadline_cloud_for_houdini._assets._get_usd_output_directories",
+        return_value=set(),
+    )
+    def test_only_real_misses_are_reported(self, mock_output_dirs, houdini_install):
+        mock_layer = mock.Mock()
+        mock_layer.realPath = "/scene/scene.usda"
+
+        with mock.patch(
+            "deadline.houdini_submitter.python.deadline_cloud_for_houdini._assets.UsdUtils"
+        ) as mock_usd_utils:
+            mock_usd_utils.ComputeAllDependencies.return_value = (
+                [mock_layer],
+                [],
+                ["invokegraph.py", "/missing/texture.exr", "studio_procedural.py"],
+            )
+
+            _, _, unresolved = _get_usd_asset_references({"/scene/scene.usda"})
+
+        assert unresolved == ["/missing/texture.exr", "studio_procedural.py"]
 
 
 class TestGetUsdOutputDirectories:
