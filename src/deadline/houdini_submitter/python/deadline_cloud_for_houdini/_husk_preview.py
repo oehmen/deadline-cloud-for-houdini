@@ -27,6 +27,7 @@ class HuskExportPreview:
         self._nodes: list[hou.OpNode] = []
         self._events: tuple = ()
         self._watching_hip = False
+        self._watching_context_options = False
         self._ignore_unchanged_writes = None
         self._valid = False
 
@@ -36,6 +37,7 @@ class HuskExportPreview:
             rop.sessionId(),
             hou.hipFile.path(),
             hou.getenv("HIP"),
+            hou.getenv("JOB"),
             hou.time(),
             hou.fps(),
             hou.playbar.frameRange(),
@@ -75,6 +77,9 @@ class HuskExportPreview:
                     self._nodes.append(node)
             hou.hipFile.addEventCallback(self._hip_changed)
             self._watching_hip = True
+            # Global Solaris context options can change the cook without a node edit.
+            hou.addContextOptionChangeCallback(self.invalidate)
+            self._watching_context_options = True
         except (OSError, hou.Error):
             self.clear()
             return
@@ -155,6 +160,9 @@ class HuskExportPreview:
         self._exports = {}
         self._stamps = {}
         self._context = ()
+        if self._watching_context_options:
+            hou.removeContextOptionChangeCallback(self.invalidate)
+            self._watching_context_options = False
         if self._watching_hip:
             hou.hipFile.removeEventCallback(self._hip_changed)
             self._watching_hip = False

@@ -25,10 +25,20 @@ def watched_preview(monkeypatch, tmp_path):
 
     hip = Mock()
     hip.path.return_value = "/project/scene.hip"
+    context_callbacks = []
+
+    def set_context_option(name, _value):
+        for callback in tuple(context_callbacks):
+            callback(name)
+
     fake_hou = SimpleNamespace(
         node=Mock(return_value=root),
         OpNode=Mock,
         hipFile=hip,
+        addContextOptionChangeCallback=context_callbacks.append,
+        removeContextOptionChangeCallback=context_callbacks.remove,
+        setContextOption=set_context_option,
+        contextOptionChangeCallbacks=lambda: tuple(context_callbacks),
         nodeEventType=Mock(),
         getenv=Mock(return_value="/project"),
         time=Mock(return_value=1.0),
@@ -63,7 +73,7 @@ def test_unchanged_preview_is_consumed_once_after_settings_write(watched_preview
     stale.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["scene_edit", "settings", "frame", "file", "node"])
+@pytest.mark.parametrize("change", ["scene_edit", "settings", "frame", "job", "file", "node"])
 def test_preview_rejects_stale_exports(change, watched_preview):
     preview, _exports, rop, other, parm, file, stale = watched_preview
     if change == "scene_edit":
@@ -73,6 +83,10 @@ def test_preview_rejects_stale_exports(change, watched_preview):
         preview.persist_settings(rop, lambda: setattr(parm.rawValue, "return_value", "1"))
     elif change == "frame":
         _husk_preview.hou.time.return_value = 2.0
+    elif change == "job":
+        _husk_preview.hou.getenv.side_effect = lambda name: (
+            "/new_project" if name == "JOB" else "/project"
+        )
     elif change == "file":
         file.unlink()
     else:
@@ -80,6 +94,16 @@ def test_preview_rejects_stale_exports(change, watched_preview):
 
     assert preview.take_exports(rop) == {}
     stale.assert_called_once()
+
+
+def test_global_solaris_context_edit_rejects_preview_and_removes_callback(watched_preview):
+    preview, _exports, rop, _other, _parm, _file, stale = watched_preview
+
+    _husk_preview.hou.setContextOption("render_variant", "final")
+
+    assert preview.take_exports(rop) == {}
+    stale.assert_called_once()
+    assert _husk_preview.hou.contextOptionChangeCallbacks() == ()
 
 
 def test_scan_uses_exported_inputs_and_reports_usd_and_ocio_warnings(monkeypatch, tmp_path):
