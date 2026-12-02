@@ -64,6 +64,32 @@ def test_write_ui_settings_to_node_writes_expected_parms():
     parms["adaptor_wheels"].set.assert_called_once_with("/wheels")
 
 
+def test_write_ui_settings_to_node_leaves_unchanged_parms_alone():
+    """Setting a parm replaces its expression (the default name is $HIPNAME) with a literal."""
+    node, parms = _mock_node_with_parms()
+    for name, evaluated in (("name", "scene_v001"), ("priority", 75), ("auto_save_hip", 1)):
+        node.parm(name).eval.return_value = evaluated
+    node.parm("description").eval.return_value = "old"
+    node.parm("initial_status").eval.side_effect = RuntimeError("broken expression")
+
+    write_ui_settings_to_node(
+        node,
+        HoudiniSubmitterUISettings(
+            name="scene_v001",
+            description="new",
+            priority=75,
+            initial_status="SUSPENDED",
+            auto_save_hip=True,
+        ),
+    )
+
+    parms["name"].set.assert_not_called()
+    parms["priority"].set.assert_not_called()
+    parms["auto_save_hip"].set.assert_not_called()
+    parms["description"].set.assert_called_once_with("new")
+    parms["initial_status"].set.assert_called_once_with("SUSPENDED")
+
+
 def test_write_ui_settings_to_node_does_not_write_frame_or_take_parms():
     """Frame range/take are owned by the panel's frame controls and must not be clobbered."""
     node, parms = _mock_node_with_parms()
