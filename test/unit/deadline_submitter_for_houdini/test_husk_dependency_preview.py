@@ -1,6 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 from contextlib import nullcontext
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -142,11 +143,17 @@ def test_scan_uses_exported_inputs_and_reports_usd_and_ocio_warnings(monkeypatch
     ocio = tmp_path / "config.ocio"
     lut_dir = tmp_path / "luts"
     lut_dir.mkdir()
+    (tmp_path / "sub").mkdir()
     for path in (usd, texture, ocio):
         path.touch()
+    # The export reports a path that is not in normal form, as Houdini does with forward slashes
+    # on Windows. The USD dependency scan returns the root layer in normal form.
+    exported = (tmp_path / "sub" / ".." / "__render__.usd").as_posix()
     step_plan = Mock(return_value=[step])
-    export = Mock(return_value=(usd.as_posix(), {}))
-    dependencies = Mock(return_value=({str(texture)}, set(), ["missing.usd"]))
+    export = Mock(return_value=(exported, {}))
+    dependencies = Mock(
+        return_value=({str(texture), os.path.normpath(exported)}, set(), ["missing.usd"])
+    )
     ocio_config = SimpleNamespace(getSearchPaths=lambda: ["luts", "missing-luts"])
     fake_ocio = SimpleNamespace(Config=SimpleNamespace(CreateFromFile=lambda _path: ocio_config))
     monkeypatch.setitem(sys.modules, "PyOpenColorIO", fake_ocio)
@@ -165,9 +172,11 @@ def test_scan_uses_exported_inputs_and_reports_usd_and_ocio_warnings(monkeypatch
 
     step_plan.assert_called_once_with(rop, True)
     export.assert_called_once_with(step)
-    dependencies.assert_called_once_with({usd.as_posix()}, include_outputs=False)
-    assert refs.input_filenames == {usd.as_posix(), str(texture), str(ocio)}
+    dependencies.assert_called_once_with({exported}, include_outputs=False)
+    # The root USD is listed once, in normal form.
+    assert refs.input_filenames == {os.path.normpath(exported), str(texture), str(ocio)}
     assert refs.input_directories == {str(lut_dir)}
     assert "missing.usd" in warnings[0]
     assert "missing-luts" in warnings[1]
-    assert exports == {("beauty", "/stage/render", (2, 8, 3)): usd.as_posix()}
+    # The reuse key keeps the path exactly as exported.
+    assert exports == {("beauty", "/stage/render", (2, 8, 3)): exported}

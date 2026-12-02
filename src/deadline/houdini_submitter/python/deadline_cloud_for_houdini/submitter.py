@@ -2187,8 +2187,9 @@ def _scan_husk_dependencies(
     paths = set(exports.values())
     refs = _get_scene_asset_references(rop, evaluate=True, use_husk=True)
     warnings = _add_husk_usd_dependencies(paths, refs)
-    # The root render USD is a PATH parameter in the bundle and is also uploaded.
-    refs.input_filenames.update(paths)
+    # The root render USD is a PATH parameter in the bundle and is also uploaded. Normalize it the
+    # way the USD dependency scan does, or Windows lists it twice (C:/x/a.usd and C:\x\a.usd).
+    refs.input_filenames.update(_normalize_asset_path(path) for path in paths)
     refs = with_ocio_assets(refs, session_ocio_config(), warnings=warnings)
     return refs, warnings, exports
 
