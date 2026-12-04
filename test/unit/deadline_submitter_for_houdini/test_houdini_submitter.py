@@ -13,6 +13,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+import yaml
 
 from deadline.client.job_bundle.submission import AssetReferences
 
@@ -296,12 +297,261 @@ def test_get_asset_references_returns_typed_scene_scan():
     ):
         hou_mock.node.return_value = _make_rop()
         result = api.get_asset_references(submitter.HoudiniSubmitterSettings())
-    assert result is refs
+    assert result == refs
     assert isinstance(result, AssetReferences)
     scan.assert_called_once()
+
+
+def test_get_asset_references_without_settings_uses_session_ocio(tmp_path, monkeypatch):
+    api = submitter.HoudiniSubmitter("/out/deadline_cloud1")
+    config = tmp_path / "config.ocio"
+    monkeypatch.setenv("OCIO", str(config))
+    refs = AssetReferences(input_filenames={"/scene.hip"})
+    with (
+        mock.patch.object(submitter, "hou") as hou_mock,
+        mock.patch.object(submitter, "_get_scene_asset_references", return_value=refs),
+        mock.patch.object(submitter, "with_ocio_assets", return_value=refs) as ocio_assets,
+    ):
+        hou_mock.node.return_value = _make_rop()
+        result = api.get_asset_references(None)
+
+    ocio_assets.assert_called_once_with(refs, str(config))
+    assert result == refs
+
+
+@pytest.mark.parametrize("attachments_first", [False, True])
+def test_husk_submission_shares_one_export_and_rebuilds_for_next_job(
+    tmp_path, monkeypatch, attachments_first
+):
+    rop = _make_rop()
+    template_api = submitter.HoudiniSubmitter(rop.path())
+    attachment_api = submitter.HoudiniSubmitter(rop.path())
+    monkeypatch.setattr(template_api, "_get_rop_node", lambda: rop)
+    monkeypatch.setattr(attachment_api, "_get_rop_node", lambda: rop)
+    monkeypatch.setattr(submitter, "_ods_use_husk", lambda _rop: True)
+    monkeypatch.setattr(submitter, "get_queue_parameter_values_as_openjd", lambda _rop: [])
+    monkeypatch.setattr(
+        submitter, "_get_scene_asset_references", lambda *_args, **_kwargs: AssetReferences()
+    )
+    monkeypatch.setattr(
+        submitter,
+        "_get_evaluated_asset_references",
+        lambda *_args, **_kwargs: AssetReferences(input_directories={str(tmp_path / "manual")}),
+    )
+
+    exports = {}
+
+    def build_template(_rop, *, husk_parameter_values):
+        number = len(exports) + 1
+        export = tmp_path / f"render_{number}.usda"
+        layer = tmp_path / f"asset_{number}.usda"
+        export.touch()
+        layer.touch()
+        exports[str(export)] = str(layer)
+        husk_parameter_values.append({"name": "RenderUsdFile_rop", "value": str(export)})
+        return {"parameterDefinitions": [], "steps": [{}]}
+
+    def scan(export_paths, *, include_outputs):
+        assert not include_outputs
+        return {exports[export] for export in export_paths}, set(), []
+
+    monkeypatch.setattr(submitter, "_get_job_template", build_template)
+    monkeypatch.setattr(submitter, "_get_usd_asset_references", scan)
+    requirements = {"amounts": [{"name": "amount.worker.vcpu", "min": 4}]}
+    for number in (1, 2):
+        settings = submitter.HoudiniSubmitterSettings(job_name="Edited")
+        if attachments_first:
+            refs = attachment_api.get_asset_references(settings)
+        template = template_api.get_job_template(settings, requirements)
+        params = attachment_api.get_parameter_values(settings, [])
+        if not attachments_first:
+            refs = attachment_api.get_asset_references(settings)
+        overrides = [{"name": "CondaPackages", "value": "houdini"}]
+        updated_params = attachment_api.get_parameter_values(settings, overrides)
+        assert updated_params == params + overrides
+        assert attachment_api.get_asset_references(settings) == refs
+        assert template_api.get_job_template(settings, requirements) == template
+
+        assert len(exports) == number
+        assert template["name"] == "Edited"
+        assert template["steps"][0]["hostRequirements"] == requirements
+        assert {"name": "RenderUsdFile_rop", "value": str(tmp_path / f"render_{number}.usda")} in params
+        assert refs.input_filenames == {str(tmp_path / f"asset_{number}.usda")}
+        assert refs.input_directories == {str(tmp_path / "manual")}
+
+    for number in (3, 4):
+        context = template_api.get_submission_context(settings, queue_parameters=[])
+        assert context.settings is settings
+        assert context.asset_references.input_filenames == {str(tmp_path / f"asset_{number}.usda")}
+        assert len(exports) == number
+
+
+def test_unresolved_husk_inputs_warn_and_keep_resolved_attachments(tmp_path, monkeypatch, caplog):
+    export = tmp_path / "render.usda"
+    layer = tmp_path / "resolved.usda"
+    manual = tmp_path / "manual.txt"
+    for path in (export, layer, manual):
+        path.touch()
+    refs = AssetReferences(input_filenames={str(manual)})
+    monkeypatch.setattr(
+        submitter,
+        "_get_usd_asset_references",
+        lambda *args, **kwargs: ({str(export), str(layer)}, set(), ["missing.usda"]),
+    )
+
+    warnings = submitter._ods_add_husk_export_dependencies(
+        [{"name": "RenderUsdFile_rop", "value": str(export)}], refs
+    )
+
+    assert refs.input_filenames == {str(export), str(layer), str(manual)}
+    assert len(warnings) == 1
+    assert "missing.usda" in warnings[0]
+    assert "missing.usda" in caplog.text
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_or_unreadable_husk_export_still_blocks_bundle(tmp_path, monkeypatch, missing):
+    export = tmp_path / "render.usda"
+    if not missing:
+        export.touch()
+    scan = mock.Mock(side_effect=OSError("could not parse render USD"))
+    monkeypatch.setattr(submitter, "_get_usd_asset_references", scan)
+    refs = AssetReferences()
+
+    with pytest.raises(submitter.NonValidInputError, match="render.usda"):
+        submitter._ods_add_husk_export_dependencies(
+            [{"name": "RenderUsdFile_rop", "value": str(export)}], refs
+        )
+
+    assert scan.called == (not missing)
+    assert not refs.input_filenames
 
 
 def test_missing_rop_raises_runtimeerror():
     api = submitter.HoudiniSubmitter()  # no path -> _get_rop_node returns None
     with pytest.raises(RuntimeError, match="Cannot find ROP node"):
         api.get_job_template(submitter.HoudiniSubmitterSettings())
+
+
+@pytest.mark.parametrize("source", ["unset", "builtin", "file"])
+def test_create_job_bundle_uses_session_ocio(source, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    config = tmp_path / "config.ocio"
+    config.touch()
+    luts = tmp_path / "relative luts"
+    luts.mkdir()
+    if source == "file":
+        value = str(config)
+        monkeypatch.setitem(
+            sys.modules,
+            "PyOpenColorIO",
+            SimpleNamespace(
+                Config=SimpleNamespace(
+                    CreateFromFile=mock.Mock(
+                        return_value=SimpleNamespace(
+                            getSearchPaths=lambda: ["relative luts", "missing luts"]
+                        )
+                    )
+                )
+            ),
+        )
+    elif source == "builtin":
+        value = "ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4"
+    else:
+        value = ""
+
+    if value:
+        monkeypatch.setenv("OCIO", value)
+    else:
+        monkeypatch.delenv("OCIO", raising=False)
+
+    adaptor_environment = {"name": "Adaptor", "variables": {"Other": "value"}}
+    template = {"jobEnvironments": [adaptor_environment], "parameterDefinitions": []}
+    references = AssetReferences(input_filenames={"scene.hip"}, referenced_paths={"manual"})
+    rop = _make_rop()
+    with (
+        mock.patch.object(submitter, "hou") as hou_mock,
+        mock.patch.object(submitter, "_get_hip_file", return_value="scene.hip"),
+        mock.patch.object(submitter, "_get_job_template", return_value=template),
+        mock.patch.object(submitter, "get_queue_parameter_values_as_openjd", return_value=[]),
+        mock.patch.object(submitter, "_ods_use_husk", return_value=False),
+    ):
+        hou_mock.node.return_value = rop
+        hou_mock.hipFile.basename.return_value = "scene.hip"
+        hou_mock.playbar.frameRange.return_value = (1, 100)
+        warnings = submitter._create_job_bundle(rop, str(tmp_path), references)
+
+    template = yaml.safe_load((tmp_path / "template.yaml").read_text(encoding="utf8"))
+    params = yaml.safe_load((tmp_path / "parameter_values.yaml").read_text(encoding="utf8"))
+    assets = yaml.safe_load((tmp_path / "asset_references.yaml").read_text(encoding="utf8"))
+    written_refs = AssetReferences.from_dict(assets)
+    envs = template["jobEnvironments"]
+    values = {param["name"]: param["value"] for param in params["parameterValues"]}
+    definitions = template["parameterDefinitions"]
+    if source == "file":
+        assert warnings == [f"OCIO search directory does not exist: {tmp_path / 'missing luts'}"]
+        assert envs[0]["variables"]["OCIO"] == "{{Param.OCIOConfigFile}}"
+        assert definitions == [
+            {
+                "name": "OCIOConfigFile",
+                "type": "PATH",
+                "objectType": "FILE",
+                "dataFlow": "IN",
+                "default": "",
+                "userInterface": {"control": "HIDDEN"},
+            }
+        ]
+        assert values["OCIOConfigFile"] == str(config)
+        assert written_refs.input_filenames == {"scene.hip", str(config)}
+        assert written_refs.input_directories == {str(luts)}
+    else:
+        assert warnings == []
+        assert "OCIOConfigFile" not in values
+        assert definitions == []
+        assert written_refs.to_dict() == references.to_dict()
+        if source == "builtin":
+            assert envs[0]["variables"]["OCIO"] == value
+        else:
+            assert envs == [adaptor_environment]
+    assert envs[-1] == adaptor_environment
+    assert written_refs.referenced_paths == {"manual"}
+    assert references.input_filenames == {"scene.hip"}
+
+
+def test_ocio_only_attaches_existing_portable_search_directories(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    import sys
+
+    from deadline.houdini_submitter.python.deadline_cloud_for_houdini._ocio import (
+        with_ocio_assets,
+    )
+
+    config_dir = tmp_path / "pipeline"
+    config_dir.mkdir()
+    config = config_dir / "config.ocio"
+    config.touch()
+    sibling = tmp_path / "shared luts"
+    sibling.mkdir()
+    search_paths = ["../shared luts", "missing", "P:/pipeline/luts", "${LUT_ROOT}", ".", ".."]
+    monkeypatch.setitem(
+        sys.modules,
+        "PyOpenColorIO",
+        SimpleNamespace(
+            Config=SimpleNamespace(
+                CreateFromFile=mock.Mock(
+                    return_value=SimpleNamespace(getSearchPaths=lambda: search_paths)
+                )
+            )
+        ),
+    )
+
+    refs = with_ocio_assets(AssetReferences(), str(config))
+
+    assert refs.input_filenames == {str(config)}
+    assert refs.input_directories == {str(sibling)}
+    assert "search directory does not exist" in caplog.text
+    assert "P:/pipeline/luts" in caplog.text
+    assert "${LUT_ROOT}" in caplog.text
+    assert "includes the directory containing the config" in caplog.text

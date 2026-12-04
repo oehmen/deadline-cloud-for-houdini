@@ -20,6 +20,9 @@ setattr(this_module, "IntParmTemplate", Mock(name=module_name + ".IntParmTemplat
 setattr(this_module, "LoadWarning", Mock(name=module_name + ".LoadWarning"))
 setattr(this_module, "Node", Mock(name=module_name + ".Node"))
 setattr(this_module, "Parm", Mock(name=module_name + ".Parm"))
+# A real class (not a Mock) so isinstance(node, hou.RopNode) works; give a mock node
+# ``__class__ = hou.RopNode`` to make it a render node.
+setattr(this_module, "RopNode", type("RopNode", (), {}))
 setattr(this_module, "ParmTemplate", Mock(name=module_name + ".ParmTemplate"))
 setattr(this_module, "StringParmTemplate", Mock(name=module_name + ".StringParmTemplate"))
 setattr(this_module, "ToggleParmTemplate", Mock(name=module_name + ".ToggleParmTemplate"))
@@ -28,6 +31,7 @@ setattr(
 )
 setattr(this_module, "exit", Mock(name=module_name + ".exit"))
 setattr(this_module, "fileReferences", Mock(name=module_name + ".fileReferences"))
+setattr(this_module, "frame", Mock(name=module_name + ".frame", return_value=1.0))
 setattr(this_module, "folderType", Mock(name=module_name + ".FolderParmTemplate"))
 setattr(this_module, "hipFile", Mock(name=module_name + ".hipFile"))
 setattr(this_module, "hscript", Mock(name=module_name + ".hscript"))
