@@ -221,6 +221,11 @@ class _FakeExportParm:
     def isLocked(self):
         return False
 
+    def unexpandedString(self):
+        if self._expression is not None or self._referenced is not self:
+            raise RuntimeError("Parameter has an expression")
+        return self._raw
+
     def evalAsNodes(self):
         return []
 
@@ -1318,6 +1323,7 @@ def _patched_parm_types():
     return (
         patch.object(submitter.hou, "parmTemplateType", _PARM_TYPES, create=True),
         patch.object(submitter.hou, "stringParmType", _STRING_TYPES, create=True),
+        patch.object(submitter.hou, "Error", RuntimeError, create=True),
     )
 
 
@@ -1521,7 +1527,8 @@ def test_export_set_drops_a_reference_on_the_copy_instead_of_writing_through(tmp
 
 
 def _bake(copy_parm, src_parm):
-    with _patched_parm_types()[0], _patched_parm_types()[1]:
+    types_patch, string_patch, error_patch = _patched_parm_types()
+    with types_patch, string_patch, error_patch:
         submitter._ods_bake_parm(copy_parm, src_parm)
 
 
@@ -1624,6 +1631,7 @@ def test_bake_skips_buttons_and_folders():
 def _rop_for_copy(category):
     rop = Mock()
     rop.type.return_value.category.return_value = category
+    rop.inputs.return_value = []
     rop.parm.side_effect = lambda name: Mock(name="src_" + name)
     return rop
 
@@ -1667,3 +1675,90 @@ def test_export_rop_copy_deletes_the_network_when_copying_fails():
             submitter._ods_export_rop_copy(rop)
 
     out.createNode.return_value.destroy.assert_called_once_with()
+
+
+class _FrameParm(_FakeExportParm):
+    """A string parm that expands $F4 at the current frame, like Houdini's evaluation."""
+
+    frame = {"value": 7}
+
+    def eval(self):
+        value = super().eval()
+        return (
+            value.replace("$F4", "%04d" % self.frame["value"]) if isinstance(value, str) else value
+        )
+
+
+def test_bake_keeps_frame_variables_of_a_referenced_string_parm():
+    # outputimage = chs("../path") on an HDA parm holding $F4. The copy must keep $F4, not
+    # the artist's value at the current frame, or every frame writes the same file (#74).
+    hda_path = _FrameParm("/stage/wrap/path", "$HIP/render/beauty.$F4.exr")
+    src = _FrameParm("/stage/wrap/render1/outputimage", 'chs("../path")', referenced=hda_path)
+    missing = _FrameParm("/out/ods_husk_export/path", "")
+    copy_parm = _FrameParm(
+        "/out/ods_husk_export/render1/outputimage", 'chs("../path")', referenced=missing
+    )
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.rawValue() == "$HIP/render/beauty.$F4.exr"
+    values = []
+    for frame in (1, 2, 3):
+        _FrameParm.frame["value"] = frame
+        values.append(copy_parm.eval())
+    assert values == [
+        "$HIP/render/beauty.0001.exr",
+        "$HIP/render/beauty.0002.exr",
+        "$HIP/render/beauty.0003.exr",
+    ]
+    _assert_untouched(src, hda_path)
+
+
+def test_bake_uses_the_value_when_the_string_depends_on_the_hda():
+    # A string whose variables resolve differently on the copy (e.g. $OS of the HDA) gets
+    # the artist's evaluated value instead.
+    class _OsParm(_FakeExportParm):
+        def __init__(self, path, raw, owner, referenced=None):
+            super().__init__(path, raw, referenced)
+            self._owner = owner
+
+        def eval(self):
+            value = super().eval()
+            if isinstance(value, str) and self._referenced is self:
+                return value.replace("$OS", self._owner)
+            return value
+
+    hda_path = _OsParm("/stage/wrap/path", "$HIP/render/$OS.exr", "wrap")
+    src = _OsParm("/stage/wrap/render1/outputimage", "", "render1", referenced=hda_path)
+    missing = _OsParm("/out/ods_husk_export/path", "", "ods_husk_export")
+    copy_parm = _OsParm(
+        "/out/ods_husk_export/render1/outputimage", "", "render1", referenced=missing
+    )
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.rawValue() == "$HIP/render/wrap.exr"
+
+
+def test_export_rop_copy_feeds_a_lop_rops_input_through_a_fetch():
+    # A LOP ROP without a LOP Path renders its wired input; copyNodesTo drops the wire.
+    lop_category = object()
+    rop = _rop_for_copy(lop_category)
+    source = Mock(**{"path.return_value": "/stage/karma_settings"})
+    rop.inputs.return_value = [source]
+    copy = Mock(**{"parms.return_value": []})
+    out = Mock()
+    network = out.createNode.return_value
+    fetch = network.createNode.return_value
+
+    with (
+        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
+        patch.object(submitter.hou, "node", return_value=out),
+        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
+    ):
+        submitter._ods_export_rop_copy(rop)
+
+    network.createNode.assert_called_once_with("fetch", "input_stage")
+    fetch.parm.assert_called_once_with("loppath")
+    fetch.parm.return_value.set.assert_called_once_with("/stage/karma_settings")
+    copy.setInput.assert_called_once_with(0, fetch)

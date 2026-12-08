@@ -996,8 +996,10 @@ def _ods_bake_parm(copy_parm: hou.Parm, src_parm: hou.Parm) -> None:
 
     Only parms that evaluate differently on the copy change: references to the HDA around
     the artist's ROP, relative node paths and other context-dependent expressions break when
-    the ROP is copied elsewhere. Node paths become absolute; other values are taken at the
-    current frame. ``src_parm`` is only read.
+    the ROP is copied elsewhere. Node paths become absolute. A string parm gets the
+    referenced parm's unexpanded string when it evaluates the same on the copy (so ``$F4``
+    still changes per frame); other values are taken at the current frame. ``src_parm`` is
+    only read.
     """
     template = src_parm.parmTemplate()
     if template.type() in (
@@ -1009,7 +1011,8 @@ def _ods_bake_parm(copy_parm: hou.Parm, src_parm: hou.Parm) -> None:
         hou.parmTemplateType.Separator,
     ):
         return
-    is_node_path = template.type() == hou.parmTemplateType.String and template.stringType() in (
+    is_string = template.type() == hou.parmTemplateType.String
+    is_node_path = is_string and template.stringType() in (
         hou.stringParmType.NodeReference,
         hou.stringParmType.NodeReferenceList,
     )
@@ -1035,6 +1038,18 @@ def _ods_bake_parm(copy_parm: hou.Parm, src_parm: hou.Parm) -> None:
         # Drop the copy's expression or reference first: set() would follow a reference
         # and write into the artist's node.
         copy_parm.deleteAllKeyframes()
+        if is_string and not is_node_path:
+            # Keep variables such as $F4 where they evaluate the same on the copy, so each
+            # frame of the export gets its own value. Variables tied to the node ($OS of the
+            # HDA, relative paths) evaluate differently there, so those get the value.
+            try:
+                unexpanded = src_parm.getReferencedParm().unexpandedString()
+            except hou.Error:
+                unexpanded = None  # an expression or keyframes: no plain string to copy
+            if unexpanded is not None:
+                copy_parm.set(unexpanded)
+                if copy_parm.eval() == value:
+                    return
         copy_parm.set(value)
     except (hou.Error, TypeError) as exc:
         print(f"ODS: husk export copy keeps its own value for {copy_parm.name()}: {exc}")
@@ -1045,13 +1060,21 @@ def _ods_export_rop_copy(rop: hou.Node) -> tuple[hou.Node, hou.Node]:
 
     Returns ``(network, copy)``; destroy the network when done. The copy keeps the ROP's
     type, spare parms and output processors, and holds the values the artist's ROP has (see
-    ``_ods_bake_parm``), including an absolute ``loppath`` to the stage it renders. The export
-    then changes only the copy, never the artist's ROP or the HDA around it.
+    ``_ods_bake_parm``), including an absolute ``loppath``. A LOP ROP's input is fed in
+    through a Fetch LOP, for ROPs that render their input. The export then changes only the
+    copy, never the artist's ROP or the HDA around it.
     """
     is_lop = rop.type().category() == hou.lopNodeTypeCategory()
     network = hou.node("/out").createNode("lopnet" if is_lop else "subnet", "ods_husk_export")
     try:
         (copy,) = hou.copyNodesTo([rop], network)
+        source = rop.inputs()[0] if is_lop and rop.inputs() else None
+        if source is not None:
+            # copyNodesTo doesn't copy the input wire, and a LOP ROP without a LOP Path
+            # renders its input. Feed the copy the same stage through a Fetch LOP.
+            fetch = network.createNode("fetch", "input_stage")
+            fetch.parm("loppath").set(source.path())
+            copy.setInput(0, fetch)
         for parm in copy.parms():
             src_parm = rop.parm(parm.name())
             if src_parm is not None:
