@@ -1064,35 +1064,110 @@ def _ods_export_render_usd(
     trange = rop.parm("trange")
     lopoutput_parm = lopoutput
 
+    def _parm_path(parm):
+        try:
+            path = parm.path()
+        except Exception:
+            return None
+        return path if isinstance(path, str) and path else None
+
+    def _write_target(parm):
+        # Parm.set() follows channel references (ROP parm -> HDA parm, possibly
+        # through another reference). Resolve the parm that will actually be
+        # written so we can save and restore its state, not the reference text on
+        # the ROP parm.
+        target = parm
+        seen = set()
+        while True:
+            path = _parm_path(target)
+            if path is None or path in seen:
+                return target
+            seen.add(path)
+            try:
+                referenced = target.getReferencedParm()
+            except Exception:
+                return target
+            referenced_path = _parm_path(referenced)
+            if referenced_path is None or referenced_path == path:
+                return target
+            target = referenced
+
     def _remember(parm):
-        # Remember both the raw value (preserves expressions on string parms) and the
-        # evaluated value (for toggles/ints whose rawValue() is "on"/"off" and cannot
-        # be passed back to set()). Restore tries raw first, then the numeric eval.
+        # Remember the state of the parm that set() will actually change. On a
+        # referenced parm, rawValue() is the channel-reference text, so saving the
+        # ROP parm itself is not enough: restoring it would write that text as a
+        # plain value into the referenced HDA parm.
         if parm is None:
             return None
+        target = _write_target(parm)
         try:
-            raw = parm.rawValue()
+            raw = target.rawValue()
         except Exception:
             raw = None
         try:
-            ev = parm.eval()
+            ev = target.eval()
         except Exception:
             ev = None
-        return (parm, raw, ev)
+        try:
+            keyframes = tuple(target.keyframes())
+        except Exception:
+            keyframes = None
+        try:
+            expression = target.expression()
+        except Exception:
+            expression = None
+        if not isinstance(expression, str):
+            expression = None
+        try:
+            expression_language = target.expressionLanguage() if expression is not None else None
+        except Exception:
+            expression_language = None
+        return (target, raw, ev, keyframes, expression, expression_language)
+
+    def _set_without_following(parm, value):
+        # Restore the saved parm itself. Following a channel reference here would
+        # write into the parm on the other end a second time.
+        try:
+            parm.set(value, follow_parm_reference=False)
+            return
+        except TypeError:
+            # Older Houdini builds without the follow_parm_reference keyword.
+            pass
+        parm.set(value)
 
     def _restore(entry):
         if entry is None:
             return
-        parm, raw, ev = entry
-        try:
-            parm.set(raw)
-            return
-        except Exception:
-            pass
-        try:
-            parm.set(ev)
-        except Exception:
-            pass
+        parm, raw, ev, keyframes, expression, expression_language = entry
+        # Keyframes are the authoritative state: restoring only the expression
+        # can leave an extra key at the current frame after the temporary set().
+        if keyframes:
+            try:
+                parm.deleteAllKeyframes()
+                parm.setKeyframes(keyframes)
+                return
+            except Exception:
+                pass
+        if expression is not None:
+            try:
+                if expression_language is not None:
+                    parm.setExpression(expression, expression_language)
+                else:
+                    parm.setExpression(expression)
+                return
+            except Exception:
+                pass
+        if raw is not None:
+            try:
+                _set_without_following(parm, raw)
+                return
+            except Exception:
+                pass
+        if ev is not None:
+            try:
+                _set_without_following(parm, ev)
+            except Exception:
+                pass
 
     saved = []  # list of (parm, raw, eval) remembered BEFORE mutation
     try:
@@ -1150,7 +1225,9 @@ def _ods_export_render_usd(
             # the (empty) husk launch failed. Verified below by checking the file exists.
             pass
     finally:
-        for entry in saved:
+        # Restore in reverse order: if several temporary parms resolve to the same
+        # referenced parm, the first saved (pre-export) state must win.
+        for entry in reversed(saved):
             _restore(entry)
 
     usd_path = None

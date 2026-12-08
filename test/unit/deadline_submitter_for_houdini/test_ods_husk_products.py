@@ -182,6 +182,71 @@ def _make_rop_for_export(rop_name="usdrender_rop1"):
     return rop, parms, _FakeOperationFailed
 
 
+class _FakeExportParm:
+    """Minimal Parm test double with channel-reference following and state restore."""
+
+    def __init__(self, path, raw, referenced=None):
+        self._path = path
+        self._raw = raw
+        self._eval = raw
+        self._referenced = self if referenced is None else referenced
+        self._keyframes = ()
+        self._expression = None
+        self._expression_language = None
+        self.set_calls = []
+        self.set_expression_calls = []
+
+    def path(self):
+        return self._path
+
+    def rawValue(self):
+        return self._raw
+
+    def eval(self):
+        if self._referenced is not self:
+            return self._referenced.eval()
+        return self._eval
+
+    def getReferencedParm(self):
+        return self._referenced
+
+    def keyframes(self):
+        return self._keyframes
+
+    def expression(self):
+        if self._expression is None:
+            raise RuntimeError("Parameter is not animated")
+        return self._expression
+
+    def expressionLanguage(self):
+        if self._expression is None:
+            raise RuntimeError("Parameter is not animated")
+        return self._expression_language
+
+    def set(self, value, language=None, follow_parm_reference=True):
+        self.set_calls.append((value, follow_parm_reference))
+        if follow_parm_reference and self._referenced is not self:
+            self._referenced.set(value)
+            return
+        self._raw = value
+        self._eval = value
+        if self._keyframes:
+            self._keyframes = self._keyframes + (("temporary", value),)
+
+    def setExpression(self, expression, language=None):
+        self.set_expression_calls.append((expression, language))
+        self._expression = expression
+        self._expression_language = language
+        self._raw = expression
+        self._eval = expression
+
+    def deleteAllKeyframes(self):
+        self._keyframes = ()
+
+    def setKeyframes(self, keyframes):
+        self._keyframes = tuple(keyframes)
+
+
 def test_export_render_usd_uses_neutral_hip_dir(tmp_path):
     rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
 
@@ -214,6 +279,88 @@ def test_export_render_usd_uses_neutral_hip_dir(tmp_path):
         parms["savetodirectory_directory"].rawValue() == "$HOUDINI_TEMP_DIR/usd_renders/$RENDERID"
     )
     assert parms["rendercommand"].rawValue() == "husk"
+
+
+def _run_export_with_savedir(tmp_path, savedir):
+    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    parms["savetodirectory_directory"] = savedir
+
+    def _fake_render(verbose=False):
+        export_dir = Path(savedir.eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+    ):
+        _ods_export_render_usd("/stage/usdrender_rop1")
+
+
+@pytest.mark.parametrize("two_step", [False, True], ids=["direct-reference", "two-step-chain"])
+def test_export_render_usd_restores_referenced_parm(tmp_path, two_step):
+    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
+    middle = None
+    if two_step:
+        middle = _FakeExportParm(
+            "/stage/usdrender_rop1/path_mid", 'chs("../path_layer")', referenced=final
+        )
+        savedir = _FakeExportParm(
+            "/stage/usdrender_rop1/savetodirectory_directory",
+            'chs("../path_mid")',
+            referenced=middle,
+        )
+    else:
+        savedir = _FakeExportParm(
+            "/stage/usdrender_rop1/savetodirectory_directory",
+            'chs("../path_layer")',
+            referenced=final,
+        )
+    original_reference = savedir.rawValue()
+
+    _run_export_with_savedir(tmp_path, savedir)
+
+    assert savedir.rawValue() == original_reference
+    if middle is not None:
+        assert middle.rawValue() == 'chs("../path_layer")'
+    assert final.rawValue() == "$HIP/render/beauty.usd"
+    assert final.set_calls[-1] == ("$HIP/render/beauty.usd", False)
+
+
+def test_export_render_usd_restores_referenced_expression_and_language(tmp_path):
+    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
+    final._expression = '$HIP/render/$HIPNAME/"beauty.usd"'
+    final._expression_language = "hscript-sentinel"
+    savedir = _FakeExportParm(
+        "/stage/usdrender_rop1/savetodirectory_directory",
+        'chs("../path_layer")',
+        referenced=final,
+    )
+
+    _run_export_with_savedir(tmp_path, savedir)
+
+    assert final.set_expression_calls == [('$HIP/render/$HIPNAME/"beauty.usd"', "hscript-sentinel")]
+
+
+def test_export_render_usd_restores_referenced_keyframes(tmp_path):
+    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
+    final._keyframes = ("key-at-1", "key-at-10")
+    savedir = _FakeExportParm(
+        "/stage/usdrender_rop1/savetodirectory_directory",
+        'chs("../path_layer")',
+        referenced=final,
+    )
+
+    _run_export_with_savedir(tmp_path, savedir)
+
+    assert final.keyframes() == ("key-at-1", "key-at-10")
 
 
 def test_export_render_usd_falls_back_to_ayon_driver_path(tmp_path):
