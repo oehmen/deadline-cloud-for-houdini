@@ -280,6 +280,9 @@ class TestRemapLopFilePaths:
         template.type.return_value = hou.parmTemplateType.String
         template.stringType.return_value = string_type
         parm.parmTemplate.return_value = template
+        # A parm on a node that isn't inside any HDA, so a refused set() is not retried.
+        parm.getReferencedParm.return_value = parm
+        parm.node.return_value.parent.return_value = None
         return parm
 
     @patch.dict("os.environ", {}, clear=True)
@@ -457,3 +460,138 @@ class TestRemapLopFilePaths:
         out, _ = capfd.readouterr()
         assert "Skipping LOP parm /stage/node/filepath1" in out
         assert "/src/asset.usd -> /dest/asset.usd" in out
+
+
+def _locked_hda_scene(*hda_names, rop_type="Lop/usd_rop", promoted=()):
+    """Fake ROP inside locked HDAs ``/stage/<hda>/...``; records unlocks and parm sets.
+
+    The ROP's trange and alfprogress refuse set() while an HDA is locked, unless they are in
+    ``promoted``, which makes them references to parms on the HDA node.
+    """
+    events: list = []
+    states: list = []
+    parent = Mock(**{"parent.return_value": None, "isLockedHDA.return_value": False})
+    path = "/stage"
+    for name in hda_names:
+        path += "/" + name
+        state = {"locked": True}
+        hda = Mock(**{"parent.return_value": parent, "path.return_value": path})
+        hda.isLockedHDA.side_effect = lambda s=state: s["locked"]
+
+        def _unlock(s=state, p=path):
+            s["locked"] = False
+            events.append(("unlock", p))
+
+        hda.allowEditingOfContents.side_effect = _unlock
+        states.append(state)
+        parent = hda
+    rop = Mock(**{"parent.return_value": parent})
+    rop.type().nameWithCategory.return_value = rop_type
+    parms = {}
+    for name in ("trange", "alfprogress"):
+        parm = Mock(**{"node.return_value": rop})
+        is_promoted = name in promoted
+        parm.getReferencedParm.return_value = (
+            Mock(**{"node.return_value": parent}) if is_promoted else parm
+        )
+
+        def _set(value, _name=name, _promoted=is_promoted):
+            if not _promoted and any(s["locked"] for s in states):
+                raise hou.PermissionError("Failed to modify node or parameter")
+            events.append(("set " + _name, value))
+
+        parm.set.side_effect = _set
+        parms[name] = parm
+    rop.parm.side_effect = parms.get
+    return rop, events
+
+
+class TestRenderNodeInLockedHda:
+    """The adaptor unlocks the HDAs around the ROP only when they refuse a parm change."""
+
+    @pytest.fixture(autouse=True)
+    def _no_pathmap(self, monkeypatch):
+        monkeypatch.delenv("HOUDINI_PATHMAP", raising=False)
+        hou.renderMethod.RopByRop = None
+
+    @staticmethod
+    def _render(rop):
+        handler = HoudiniHandler()
+        handler.node = rop
+        handler.start_render({"frame_range": {"start": 1, "end": 3, "step": 1}})
+
+    def test_unlocks_the_hda_when_it_refuses_trange(self, capfd):
+        rop, events = _locked_hda_scene("wrap")
+
+        self._render(rop)
+
+        assert events == [("unlock", "/stage/wrap"), ("set trange", 1)]
+        rop.render.assert_called_once()
+        assert "Unlocked HDA /stage/wrap for this render session only." in capfd.readouterr().out
+
+    def test_unlocks_nested_hdas_outermost_first(self):
+        rop, events = _locked_hda_scene("outer", "inner")
+
+        self._render(rop)
+
+        assert events == [
+            ("unlock", "/stage/outer"),
+            ("unlock", "/stage/outer/inner"),
+            ("set trange", 1),
+        ]
+
+    def test_leaves_the_hda_locked_when_trange_is_promoted(self):
+        # Like a studio wrapper HDA or the stock Karma ROP: trange follows a parm
+        # on the HDA node, which can be set while the HDA is locked.
+        rop, events = _locked_hda_scene("wrap", promoted=("trange",))
+
+        self._render(rop)
+
+        assert events == [("set trange", 1)]
+
+    def test_unlocks_the_hda_when_it_refuses_a_node_setting(self):
+        # A Driver USD Render ROP in an /out HDA that promotes only trange: set_node_settings
+        # changes alfprogress before trange, so that write is the one that needs the unlock.
+        rop, events = _locked_hda_scene("wrap", rop_type="Driver/usdrender", promoted=("trange",))
+
+        self._render(rop)
+
+        assert events == [("unlock", "/stage/wrap"), ("set alfprogress", 1), ("set trange", 1)]
+
+    def test_reraises_when_no_locked_hda_refuses_the_change(self):
+        rop, _events = _locked_hda_scene()  # not inside any HDA, e.g. a locked parm
+        rop.parm("trange").set.side_effect = hou.PermissionError("parm is locked")
+
+        with pytest.raises(hou.PermissionError):
+            self._render(rop)
+
+        rop.render.assert_not_called()
+
+    def test_unlocks_the_hda_for_a_refused_output_path_remap(self, monkeypatch, capfd):
+        rop, events = _locked_hda_scene("wrap")
+        parm = Mock()
+        parm.path.return_value = "/stage/wrap/render1/outputimage"
+        parm.node.return_value = rop
+        parm.getReferencedParm.return_value = parm
+        parm.parmTemplate().type.return_value = hou.parmTemplateType.String
+        parm.evalAsString.return_value = "X:/show/beauty.0001.exr"
+
+        def _set(value):
+            if rop.parent().isLockedHDA():
+                raise hou.PermissionError("Failed to modify node or parameter")
+            events.append(("set outputimage", value))
+
+        parm.set.side_effect = _set
+        node = Mock(**{"parm.return_value": parm})
+        handler = HoudiniHandler()
+        monkeypatch.setattr(
+            handler, "_ods_map_output_path", lambda path: "/mnt/show/beauty.0001.exr"
+        )
+
+        handler._ods_remap_node_output_parms(node, ("outputimage",))
+
+        assert events == [
+            ("unlock", "/stage/wrap"),
+            ("set outputimage", "/mnt/show/beauty.0001.exr"),
+        ]
+        assert "Remapped output parm /stage/wrap/render1/outputimage" in capfd.readouterr().out
