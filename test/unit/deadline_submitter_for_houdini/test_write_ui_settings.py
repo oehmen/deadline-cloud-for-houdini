@@ -705,10 +705,12 @@ def test_submit_callback_shows_dependency_warnings_on_the_modal_dialog(monkeypat
     message.exec_.assert_called_once_with()
 
 
-def _run_checks_for_rop_in_locked_hda(monkeypatch, *, use_husk, editable, choice=2):
+def _run_checks_for_rop_in_locked_hda(monkeypatch, *, use_husk, trange_blocked, choice=2):
     """Run the pre-submission checks for one ROP inside a locked HDA.
 
-    Returns the unlock prompts shown, the ``_unlock_node`` mock and the ``hou.hipFile`` mock.
+    ``trange_blocked`` says whether the HDA lock stops the ROP's frame range from being set
+    (False for a promoted trange or an Editable Nodes ROP). Returns the unlock prompts shown,
+    the ``_unlock_node`` mock and the ``hou.hipFile`` mock.
     """
     from deadline.client.job_bundle.submission import AssetReferences
     from deadline.houdini_submitter.python.deadline_cloud_for_houdini import submitter
@@ -716,7 +718,8 @@ def _run_checks_for_rop_in_locked_hda(monkeypatch, *, use_husk, editable, choice
     node, _parms = _mock_node_with_parms()
     rop = Mock()
     rop.path.return_value = "/stage/wrap/usd_rop1"
-    rop.isEditableInsideLockedHDA.return_value = editable
+    trange_target = rop.parm.return_value.getReferencedParm.return_value
+    trange_target.node.return_value.isEditableInsideLockedHDA.return_value = not trange_blocked
     node.inputAncestors.return_value = [rop]
     monkeypatch.setattr(submitter, "_follow_fetch_nodes", lambda n: n)
     monkeypatch.setattr(submitter, "_is_node_locked", lambda path: path.startswith("/stage/wrap/"))
@@ -744,11 +747,11 @@ def _run_checks_for_rop_in_locked_hda(monkeypatch, *, use_husk, editable, choice
     return prompts, unlock, hip_file
 
 
-@pytest.mark.parametrize("editable", [False, True])
-def test_locked_hda_prompt_is_skipped_in_husk_mode(monkeypatch, editable):
-    # The husk export unlocks the HDA for the export only, so there is nothing to ask.
+@pytest.mark.parametrize("trange_blocked", [False, True])
+def test_locked_hda_prompt_is_skipped_in_husk_mode(monkeypatch, trange_blocked):
+    # The husk export unlocks the HDA itself when it has to, so there is nothing to ask.
     prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
-        monkeypatch, use_husk=True, editable=editable
+        monkeypatch, use_husk=True, trange_blocked=trange_blocked
     )
 
     assert prompts == []
@@ -756,9 +759,10 @@ def test_locked_hda_prompt_is_skipped_in_husk_mode(monkeypatch, editable):
     hip_file.save.assert_not_called()
 
 
-def test_locked_hda_prompt_is_skipped_for_an_editable_rop(monkeypatch):
+def test_locked_hda_prompt_is_skipped_when_the_frame_range_can_be_set(monkeypatch):
+    # A wrapper HDA that promotes trange; an Editable Nodes ROP behaves the same.
     prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
-        monkeypatch, use_husk=False, editable=True
+        monkeypatch, use_husk=False, trange_blocked=False
     )
 
     assert prompts == []
@@ -768,7 +772,7 @@ def test_locked_hda_prompt_is_skipped_for_an_editable_rop(monkeypatch):
 
 def test_locked_hda_prompt_names_the_rop_and_says_it_saves_the_scene(monkeypatch):
     prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
-        monkeypatch, use_husk=False, editable=False, choice=2
+        monkeypatch, use_husk=False, trange_blocked=True, choice=2
     )
 
     (prompt,) = prompts
@@ -787,7 +791,7 @@ def test_locked_hda_prompt_names_the_rop_and_says_it_saves_the_scene(monkeypatch
 
 def test_locked_hda_prompt_unlock_saves_the_scene(monkeypatch):
     _prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
-        monkeypatch, use_husk=False, editable=False, choice=0
+        monkeypatch, use_husk=False, trange_blocked=True, choice=0
     )
 
     unlock.assert_called_once_with("/stage/wrap/usd_rop1")

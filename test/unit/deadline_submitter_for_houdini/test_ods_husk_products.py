@@ -154,7 +154,9 @@ def test_check_unique_param_names_accepts_distinct_names():
     _ods_check_unique_param_names(["RenderUsdFile_n", "OutputDir_n", "OutputDir_n_2"])
 
 
-def _make_rop_for_export(rop_name="usdrender_rop1"):
+def _make_rop_for_export(rop_name="usdrender_rop1", **extra):
+    """Export ROP mock; ``extra`` adds parms as ``name=(raw, eval)``."""
+
     class _FakeOperationFailed(Exception):
         pass
 
@@ -178,6 +180,7 @@ def _make_rop_for_export(rop_name="usdrender_rop1"):
         "husk_debug": _parm("off", 0),
         "rendercommand": _parm("husk"),
     }
+    parms.update({name: _parm(*values) for name, values in extra.items()})
     rop = Mock()
     rop.name.return_value = rop_name
     rop.parm.side_effect = parms.get
@@ -197,6 +200,7 @@ class _FakeExportParm:
         self._expression_language = None
         self.set_calls = []
         self.set_expression_calls = []
+        self._node = Mock(**{"isEditableInsideLockedHDA.return_value": True})
 
     def path(self):
         return self._path
@@ -211,6 +215,9 @@ class _FakeExportParm:
 
     def getReferencedParm(self):
         return self._referenced
+
+    def node(self):
+        return self._node
 
     def keyframes(self):
         return self._keyframes
@@ -1568,6 +1575,9 @@ class _FakeHda:
     def isLockedHDA(self):
         return self.locked
 
+    def isEditableInsideLockedHDA(self):
+        return self._parent is None or not self._parent.locked
+
     def allowEditingOfContents(self):
         if self._fail_unlock:
             raise RuntimeError("cannot unlock " + self._path)
@@ -1579,7 +1589,7 @@ class _FakeHda:
         self._events.append(("relock", self._path))
 
 
-def _put_in_locked_hdas(rop, *names, editable=False, fail_unlock=None):
+def _put_in_locked_hdas(rop, *names, fail_unlock=None):
     """Put the ROP mock inside nested locked HDAs ``/stage/<names...>``; return the event list."""
     events: list = []
     parent = _FakeHda("/stage", None, events, locked=False)
@@ -1588,15 +1598,28 @@ def _put_in_locked_hdas(rop, *names, editable=False, fail_unlock=None):
         path += "/" + name
         parent = _FakeHda(path, parent, events, fail_unlock=path == fail_unlock)
     rop.parent.return_value = parent
-    rop.isEditableInsideLockedHDA.return_value = editable
+    rop.isEditableInsideLockedHDA.return_value = False
     return events
+
+
+def _rop_parm(rop):
+    """A parm on ``rop`` itself (not a reference): blocked while the ROP's HDA is locked."""
+    parm = Mock(**{"node.return_value": rop})
+    parm.getReferencedParm.return_value = parm
+    return parm
+
+
+def _promoted_parm(rop):
+    """A ROP parm that references a parm on the HDA node, which a locked HDA doesn't block."""
+    hda_parm = Mock(**{"node.return_value": rop.parent()})
+    return Mock(**{"node.return_value": rop, "getReferencedParm.return_value": hda_parm})
 
 
 def test_unlock_hdas_for_edit_unlocks_outermost_first_and_relocks_innermost_first():
     rop = Mock()
     events = _put_in_locked_hdas(rop, "outer", "inner")
 
-    _ods_relock_hdas(_ods_unlock_hdas_for_edit(rop))
+    _ods_relock_hdas(_ods_unlock_hdas_for_edit([_rop_parm(rop), _rop_parm(rop)]))
 
     assert events == [
         ("unlock", "/stage/outer"),
@@ -1606,11 +1629,20 @@ def test_unlock_hdas_for_edit_unlocks_outermost_first_and_relocks_innermost_firs
     ]
 
 
+def test_unlock_hdas_for_edit_leaves_the_hda_locked_for_promoted_parms():
+    rop = Mock()
+    events = _put_in_locked_hdas(rop, "wrap")
+
+    assert _ods_unlock_hdas_for_edit([_promoted_parm(rop)]) == []
+    assert events == []
+
+
 def test_unlock_hdas_for_edit_leaves_an_editable_rop_alone():
     rop = Mock()
-    events = _put_in_locked_hdas(rop, "wrap", editable=True)
+    events = _put_in_locked_hdas(rop, "wrap")
+    rop.isEditableInsideLockedHDA.return_value = True  # in the HDA's Editable Nodes
 
-    assert _ods_unlock_hdas_for_edit(rop) == []
+    assert _ods_unlock_hdas_for_edit([_rop_parm(rop)]) == []
     assert events == []
 
 
@@ -1619,7 +1651,7 @@ def test_unlock_hdas_for_edit_relocks_what_it_unlocked_when_an_unlock_fails():
     events = _put_in_locked_hdas(rop, "outer", "inner", fail_unlock="/stage/outer/inner")
 
     with pytest.raises(RuntimeError, match="cannot unlock"):
-        _ods_unlock_hdas_for_edit(rop)
+        _ods_unlock_hdas_for_edit([_rop_parm(rop)])
 
     assert events == [("unlock", "/stage/outer"), ("relock", "/stage/outer")]
 
@@ -1629,6 +1661,9 @@ def test_export_render_usd_unlocks_a_locked_hda_and_locks_it_again(tmp_path, exp
     rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
     events = _put_in_locked_hdas(rop, "wrap")
     hda = rop.parent()
+    for parm in parms.values():
+        parm.node.return_value = rop
+        parm.getReferencedParm.return_value = parm
     original = {name: parm.rawValue() for name, parm in parms.items()}
     changed_while_locked = []
     for name, parm in parms.items():
@@ -1669,3 +1704,90 @@ def test_export_render_usd_unlocks_a_locked_hda_and_locks_it_again(tmp_path, exp
     assert changed_while_locked == []
     assert events == [("unlock", "/stage/wrap"), ("relock", "/stage/wrap")]
     assert {name: parm.rawValue() for name, parm in parms.items()} == original
+
+
+def _export_from_locked_hda(tmp_path, rop, parms, op_failed, frame_range=None):
+    """Run the export with ``hou`` patched; returns the frame ranges render() was given."""
+    seen: list = []
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen.append(frame_range)
+        savedir = parms.get("savetodirectory_directory")
+        export = (
+            Path(savedir.eval()) / "__render__.usd" if savedir else Path(parms["lopoutput"].eval())
+        )
+        export.parent.mkdir(parents=True, exist_ok=True)
+        export.write_text("#usda 1.0\n", encoding="utf-8")
+        if savedir:
+            raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+    with (
+        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+    ):
+        _ods_export_render_usd("/stage/wrap/rop1", frame_range=frame_range)
+    return seen
+
+
+def _record_changes_while_locked(parms, hda):
+    """Make every parm record its name when set() is called while ``hda`` is locked."""
+    changed_while_locked: list = []
+    for name, parm in parms.items():
+
+        def _set(value, _name=name, _set_value=parm.set.side_effect):
+            if hda.locked:
+                changed_while_locked.append(_name)
+            _set_value(value)
+
+        parm.set.side_effect = _set
+    return changed_while_locked
+
+
+def test_export_render_usd_unlock_covers_every_parm_it_changes(tmp_path):
+    # All export parms of a USD Render ROP in "From Stage" mode, none promoted.
+    rop, parms, op_failed = _make_rop_for_export(
+        "usdrender_rop1", allframesatonce=("off", 0), trange=("stage", 3)
+    )
+    parms["trange"].evalAsString.return_value = "stage"
+    events = _put_in_locked_hdas(rop, "wrap")
+    for parm in parms.values():
+        parm.node.return_value = rop
+        parm.getReferencedParm.return_value = parm
+    changed_while_locked = _record_changes_while_locked(parms, rop.parent())
+
+    seen = _export_from_locked_hda(tmp_path, rop, parms, op_failed, frame_range=(1, 3, 1))
+
+    assert seen == [(1, 3, 1)]
+    assert changed_while_locked == []
+    assert events == [("unlock", "/stage/wrap"), ("relock", "/stage/wrap")]
+
+
+@pytest.mark.parametrize("promoted", [True, False], ids=["promoted", "rop-own-parm"])
+def test_export_render_usd_plain_usd_rop_unlocks_only_for_a_blocked_lopoutput(tmp_path, promoted):
+    # A studio wrapper HDA: a plain USD ROP (no save-directory or render-command
+    # parms) whose lopoutput references the HDA's Output Path parm.
+    rop, parms, op_failed = _make_rop_for_export("usd_rop1")
+    for name in (
+        "savetodirectory_directory",
+        "enableoutputprocessor_savetodirectory",
+        "husk_debug",
+        "rendercommand",
+    ):
+        del parms[name]
+    events = _put_in_locked_hdas(rop, "wrap")
+    lopoutput = parms["lopoutput"]
+    lopoutput.node.return_value = rop
+    lopoutput.getReferencedParm.return_value = (
+        Mock(**{"node.return_value": rop.parent()}) if promoted else lopoutput
+    )
+
+    _export_from_locked_hda(tmp_path, rop, parms, op_failed)
+
+    assert events == ([] if promoted else [("unlock", "/stage/wrap"), ("relock", "/stage/wrap")])

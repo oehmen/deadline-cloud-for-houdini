@@ -799,17 +799,32 @@ def _ods_locked_hdas(node: hou.Node) -> list[hou.Node]:
     return hdas
 
 
-def _ods_unlock_hdas_for_edit(rop: hou.Node) -> list[hou.Node]:
-    """Unlock the locked HDAs around ``rop`` so its parms can be changed, and return them.
+def _ods_is_blocked_by_locked_hda(parm: hou.Parm) -> bool:
+    """True if a locked HDA stops ``parm`` from being changed.
 
-    A ROP in its HDA's Editable Nodes needs no unlock. ``_ods_relock_hdas`` locks the
-    returned HDAs again.
+    ``set()`` changes the parm at the end of the channel-reference chain. That parm can be
+    changed if its node isn't inside a locked HDA, is in the HDA's Editable Nodes, or is the
+    HDA node itself (a parm promoted to the HDA).
     """
-    if rop.isEditableInsideLockedHDA():
-        return []
+    return not parm.getReferencedParm().node().isEditableInsideLockedHDA()
+
+
+def _ods_unlock_hdas_for_edit(parms: list[hou.Parm]) -> list[hou.Node]:
+    """Unlock the locked HDAs that stop ``parms`` from being changed, and return them.
+
+    ``_ods_relock_hdas`` locks the returned HDAs again.
+    """
+    hdas: list[hou.Node] = []
+    for parm in parms:
+        if _ods_is_blocked_by_locked_hda(parm):
+            for hda in _ods_locked_hdas(parm.getReferencedParm().node()):
+                if hda not in hdas:
+                    hdas.append(hda)
+    # Outermost first: a nested HDA can only be unlocked after its parent.
+    hdas.sort(key=lambda hda: hda.path().count("/"))
     unlocked: list[hou.Node] = []
     try:
-        for hda in _ods_locked_hdas(rop):
+        for hda in hdas:
             hda.allowEditingOfContents()
             unlocked.append(hda)
     except Exception:
@@ -825,7 +840,15 @@ def _ods_relock_hdas(hdas: list[hou.Node]) -> None:
     which is what the locked HDA held before it was unlocked.
     """
     for hda in reversed(hdas):
-        hda.matchCurrentDefinition()
+        # Keep going: one failure must not leave the other HDAs unlocked, nor hide the
+        # export's own error when this runs in its finally block.
+        try:
+            hda.matchCurrentDefinition()
+        except Exception as exc:
+            print(
+                f"ODS: could not lock HDA {hda.path()} again: {exc}. "
+                "Run Match Current Definition on it before saving the scene."
+            )
 
 
 def _apply_host_requirements(
@@ -1049,8 +1072,9 @@ def _ods_export_render_usd(
             ``rop.render(frame_range=...)`` exports those exact frames even without
             authored stage time codes.
 
-    A ROP inside a locked HDA can't be changed, so its HDAs are unlocked for the export
-    and locked again afterwards. The artist's scene keeps the locked HDA.
+    If a locked HDA blocks one of the parms the export changes, the HDA is unlocked for
+    the export and locked again afterwards. The artist's scene keeps the locked HDA.
+    Parms promoted to the HDA node can be changed without unlocking.
 
     Returns:
         The absolute path (forward slashes) of the exported ``__render__.usd``.
@@ -1213,7 +1237,12 @@ def _ods_export_render_usd(
                 pass
 
     saved = []  # list of (parm, raw, eval) remembered BEFORE mutation
-    unlocked_hdas = _ods_unlock_hdas_for_edit(rop)
+    # The parms changed below. A locked HDA is unlocked only if it blocks one of them.
+    to_change = [savedir, savedir_enable] if savedir is not None else [lopoutput_parm]
+    to_change += [husk_debug, allframesatonce, rendercommand]
+    if frame_range is not None and trange is not None and trange.evalAsString() == "stage":
+        to_change.append(trange)
+    unlocked_hdas = _ods_unlock_hdas_for_edit([p for p in to_change if p is not None])
     try:
         if savedir is not None:
             saved.append(_remember(savedir))
@@ -2373,9 +2402,9 @@ def _run_pre_submission_checks(
     guarantees they are enforced consistently by both paths (and on every submission from the
     long-lived panel), rather than only by the ROP button.
 
-    The checks prompt the user to unlock HDAs around render ROPs (hython mode only), refresh the
-    parsed file references when the hip file is missing from them, and save unsaved scene changes
-    before the job bundle is built and uploaded. Each prompt is skipped when the corresponding
+    The checks prompt the user to unlock HDAs that block a render ROP's frame range (hython mode
+    only), refresh the parsed file references when the hip file is missing from them, and save
+    unsaved scene changes before the job bundle is built and uploaded. Each prompt is skipped when the corresponding
     ``auto_unlock_rops`` / ``auto_parse_hip`` / ``auto_save_hip`` toggle is enabled.
 
     The ``auto_*`` keyword arguments carry the user's *current* choices from the dialog's Scene
@@ -2413,9 +2442,10 @@ def _run_pre_submission_checks(
     if use_husk is None:
         use_husk = _ods_use_husk(node)
 
-    # Check for ROPs inside locked HDAs. A hython render on the farm sets parms on the ROP
-    # (frame range), which the lock blocks unless the ROP is in the HDA's Editable Nodes.
-    # Husk mode doesn't ask: the export unlocks the HDA itself and locks it again.
+    # Check for ROPs whose frame range (trange) a locked HDA blocks. A hython render on the
+    # farm sets it; adaptors released before the ODS session unlock fail there. Promoted or
+    # Editable Nodes parms aren't blocked. Husk mode doesn't ask: the export unlocks the HDA
+    # itself when it has to, and locks it again.
     locked_rops = []
     for n in all_inputs:
 
@@ -2423,7 +2453,13 @@ def _run_pre_submission_checks(
         n = _follow_fetch_nodes(n)
 
         node_path = n.path()
-        if not use_husk and _is_node_locked(node_path) and not n.isEditableInsideLockedHDA():
+        trange = n.parm("trange")
+        if (
+            not use_husk
+            and _is_node_locked(node_path)
+            and trange is not None
+            and _ods_is_blocked_by_locked_hda(trange)
+        ):
             locked_rops.append(node_path)
 
     if locked_rops:
@@ -2436,12 +2472,12 @@ def _run_pre_submission_checks(
                 "Cancel",
             )
             unlock_choice = hou.ui.displayMessage(
-                "These render ROPs are inside locked HDAs. The farm render sets parameters "
-                "on them, such as the frame range, and the lock can block that.\n\n"
+                "These render ROPs are inside locked HDAs, and the farm render needs to set "
+                "their frame range.\n\n"
                 "Unlocking saves the scene (.hip) with the HDA unlocked. It then stops "
                 "following updates to the HDA definition until you run Match Current "
-                "Definition. To avoid this, add the ROP to the HDA's Editable Nodes or "
-                "render with husk.",
+                "Definition. To avoid this, promote the frame range to the HDA, add the ROP "
+                "to the HDA's Editable Nodes, or render with husk.",
                 severity=hou.severityType.Warning,
                 title="Deadline Cloud Job Submission",
                 buttons=buttons,

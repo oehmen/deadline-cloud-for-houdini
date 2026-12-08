@@ -98,7 +98,7 @@ class HoudiniHandler:
                         if err:
                             print(f"Error remapping {parm.path()}: {err}")
                         elif mapped and mapped != original:
-                            parm.set(mapped)
+                            self._ods_set_parm(parm, mapped)
                             print(f"Remapped LOP parm {parm.path()}: " f"{original} -> {mapped}")
                 except hou.OperationFailed:
                     # Keyframed/animated parms have no single unexpanded string value, and
@@ -252,7 +252,7 @@ class HoudiniHandler:
                     continue
                 mapped = self._ods_map_output_path(original)
                 if mapped and mapped != original:
-                    parm.set(mapped)
+                    self._ods_set_parm(parm, mapped)
                     print(f"Remapped output parm {parm.path()}: {original} -> {mapped}")
             except hou.OperationFailed:
                 # Keyframed/expression parm; do not clobber the channel.
@@ -260,29 +260,33 @@ class HoudiniHandler:
             except hou.Error as exc:
                 print(f"Skipping output parm {node.path()}/{name}: {exc}")
 
-    def _ods_unlock_locked_hdas(self) -> None:
+    def _ods_set_parm(self, parm: Parm, value: Any) -> None:
         """
-        Unlock the locked HDAs around the render node when they block its frame range.
+        ``parm.set(value)``. If a locked HDA refuses the change, unlock the HDAs around the
+        parm and set it again.
 
-        start_render sets ``trange`` on the render node, which fails on a ROP inside a
-        locked HDA. The worker never saves the scene, so the unlock only affects this
-        render session. If ``trange`` can already be set (the ROP is in the HDA's Editable
-        Nodes, or the parm references the HDA's own parm as in the stock Karma ROP), the
-        HDA stays locked.
+        The worker never saves the scene, so the unlock only lasts for this render session.
+        Parms promoted to the HDA node (as in the stock Karma ROP) or in its Editable Nodes
+        are set without unlocking.
         """
-        trange = self.node.parm("trange")
-        if trange is None or trange.getReferencedParm().node().isEditableInsideLockedHDA():
+        try:
+            parm.set(value)
             return
-        hdas = []
-        parent = self.node.parent()
-        while parent is not None:
-            if parent.isLockedHDA():
-                hdas.insert(0, parent)
-            parent = parent.parent()
+        except hou.PermissionError:
+            # set() changes the parm at the end of the channel-reference chain.
+            hdas = []
+            parent = parm.getReferencedParm().node().parent()
+            while parent is not None:
+                if parent.isLockedHDA():
+                    hdas.insert(0, parent)
+                parent = parent.parent()
+            if not hdas:
+                raise
         # Outermost first: a nested HDA can only be unlocked after its parent.
         for hda in hdas:
             hda.allowEditingOfContents()
             print(f"Unlocked HDA {hda.path()} for this render session only.")
+        parm.set(value)
 
     def set_node_settings(self, node):
         # this is a place holder function
@@ -300,14 +304,14 @@ class HoudiniHandler:
             # Mantra render node
             alfredProgress = node.parm("vm_alfprogress")
             if alfredProgress is not None:
-                alfredProgress.set(1)
+                self._ods_set_parm(alfredProgress, 1)
                 print("Enabled Alfred style progress")
             verbosity = node.parm("vm_verbose")
             if verbosity is not None:
                 # Mantra verbosity is an int with range 0 to 5
                 if isinstance(verbosity.eval(), int) and verbosity.eval() < 2:
                     # 2 provides basic logging, we set it as a minimum to help with debugging issues
-                    verbosity.set(2)
+                    self._ods_set_parm(verbosity, 2)
                     if verbosity.eval() == 2:
                         # The verbosity won't be changed if the parameter is "keyed", so we check the value before
                         # logging that it was increased
@@ -320,14 +324,14 @@ class HoudiniHandler:
             # Karma render node
             alfredProgress = node.parm("alfprogress")
             if alfredProgress is not None:
-                alfredProgress.set(1)
+                self._ods_set_parm(alfredProgress, 1)
                 print("Enabled Alfred style progress")
             verbosity = node.parm("verbosity")
             if verbosity is not None:
                 # Karma verbosity is a str with options "", "3", "9", "9p", "9P"
                 # 3 means "Rendering Statistics", we set it as a minimum to help with debugging issues
                 if isinstance(verbosity.eval(), str) and verbosity.eval() == "":
-                    verbosity.set("3")
+                    self._ods_set_parm(verbosity, "3")
                     if verbosity.eval() == "3":
                         # The verbosity won't be changed if the parameter is "keyed", so we check the value before
                         # logging that it was increased
@@ -353,7 +357,6 @@ class HoudiniHandler:
         if not self.node:
             raise TypeError("Render node is 'None', no render node has been loaded")
 
-        self._ods_unlock_locked_hdas()
         self.set_node_settings(self.node)
 
         # handle wedge data
@@ -370,7 +373,7 @@ class HoudiniHandler:
             else:
                 raise ValueError(f"WEDGENUM out of range: {wedgenum}")
 
-        self.node.parm("trange").set(1)
+        self._ods_set_parm(self.node.parm("trange"), 1)
 
         # Map the render OUTPUT path(s) onto the worker filesystem. Inputs are
         # already mapped (set_scene_file -> _remap_lop_file_paths); without this the
