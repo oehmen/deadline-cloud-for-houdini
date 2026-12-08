@@ -2311,7 +2311,8 @@ def _run_pre_submission_checks(
             )
             unlock_choice = hou.ui.displayMessage(
                 "These render ROPs are inside locked HDAs, and the submission needs to change "
-                "some of their parameters.\n\n"
+                "some of their parameters. Without unlocking, the job can fail on the farm or "
+                "lose its output.\n\n"
                 "Unlocking saves the scene (.hip) with the HDA unlocked. It then stops "
                 "following updates to the HDA definition until you run Match Current "
                 "Definition. To avoid this, add the ROP to the HDA's Editable Nodes.",

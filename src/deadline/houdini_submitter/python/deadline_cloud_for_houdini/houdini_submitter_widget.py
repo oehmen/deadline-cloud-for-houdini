@@ -52,8 +52,10 @@ class SceneSettingsWidget(QWidget):
         self.auto_unlock_rops_check = QCheckBox("Automatically unlock ROPs", self)
         self.auto_unlock_rops_check.setToolTip(
             "For render ROPs inside a locked HDA: unlock the HDA and save the scene (.hip) "
-            "without asking. The HDA then stops following updates to its definition until you "
-            "run Match Current Definition. Not needed for ROPs marked editable in the HDA."
+            "without asking. Needed when rendering without husk, because the farm changes "
+            "parameters on the ROP. The HDA then stops following updates to its definition "
+            "until you run Match Current Definition. Not needed for ROPs marked editable in the "
+            "HDA."
         )
         layout.addWidget(self.auto_unlock_rops_check, qt_pos_index, 0)
 

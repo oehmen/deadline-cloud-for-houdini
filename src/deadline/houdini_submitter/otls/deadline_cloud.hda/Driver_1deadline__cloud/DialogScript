@@ -701,7 +701,7 @@
              type    toggle
              default { "0" }
              parmtag { "script_callback_language" "python" }
-             help    "For render ROPs inside a locked HDA: unlock the HDA and save the scene (.hip) without asking. The submission changes parameters on the ROP, such as the frame range, and a locked HDA blocks that. The scene is saved with the HDA unlocked, so the HDA stops following updates to its definition until you run Match Current Definition on it. Not needed for ROPs marked editable in the HDA (Editable Nodes)."
+             help    "For render ROPs inside a locked HDA: unlock the HDA and save the scene (.hip) without asking. When rendering without husk, the farm changes parameters on the ROP, such as the frame range, and a locked HDA blocks that. The scene is saved with the HDA unlocked, so the HDA stops following updates to its definition until you run Match Current Definition on it. Not needed for ROPs marked editable in the HDA (Editable Nodes)."
          }
          parm {
              name    "auto_parse_hip"

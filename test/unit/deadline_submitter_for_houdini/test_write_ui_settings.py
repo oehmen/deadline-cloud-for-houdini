@@ -769,6 +769,7 @@ def test_locked_hda_prompt_names_the_rop_and_says_it_saves_the_scene(monkeypatch
         "Cancel",
     )
     assert "saves the scene (.hip)" in prompt.args[0]
+    assert "can fail on the farm or lose its output" in prompt.args[0]
     # "Submit without unlocking" leaves the scene alone.
     unlock.assert_not_called()
     hip_file.save.assert_not_called()
