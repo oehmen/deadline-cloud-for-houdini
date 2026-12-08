@@ -782,3 +782,16 @@ def test_locked_hda_prompt_unlock_saves_the_scene(monkeypatch):
 
     unlock.assert_called_once_with("/stage/wrap/usd_rop1")
     hip_file.save.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_husk", [False, True])
+def test_locked_hda_check_runs_only_in_hython_mode(monkeypatch, use_husk):
+    # Husk mode exports the USD from a temporary copy of the ROP and the farm never opens
+    # the .hip, so a ROP inside a locked HDA needs no unlock.
+    prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
+        monkeypatch, use_husk=use_husk, editable=False
+    )
+
+    assert len(prompts) == (0 if use_husk else 1)
+    unlock.assert_not_called()
+    hip_file.save.assert_not_called()

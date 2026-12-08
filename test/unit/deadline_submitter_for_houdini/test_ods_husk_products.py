@@ -152,7 +152,9 @@ def test_check_unique_param_names_accepts_distinct_names():
     _ods_check_unique_param_names(["RenderUsdFile_n", "OutputDir_n", "OutputDir_n_2"])
 
 
-def _make_rop_for_export(rop_name="usdrender_rop1"):
+def _make_rop_for_export(rop_name="usdrender_rop1", **extra):
+    """Export ROP mock; ``extra`` adds parms as ``name=(raw, eval)``."""
+
     class _FakeOperationFailed(Exception):
         pass
 
@@ -161,6 +163,8 @@ def _make_rop_for_export(rop_name="usdrender_rop1"):
         p = Mock()
         p.rawValue.side_effect = lambda: state["raw"]
         p.eval.side_effect = lambda: state["eval"]
+        p.evalAsString.side_effect = lambda: str(state["raw"])
+        p.isLocked.return_value = False
 
         def _set(val):
             state["raw"] = val
@@ -176,6 +180,7 @@ def _make_rop_for_export(rop_name="usdrender_rop1"):
         "husk_debug": _parm("off", 0),
         "rendercommand": _parm("husk"),
     }
+    parms.update({name: _parm(*values) for name, values in extra.items()})
     rop = Mock()
     rop.name.return_value = rop_name
     rop.parm.side_effect = parms.get
@@ -210,6 +215,18 @@ class _FakeExportParm:
     def getReferencedParm(self):
         return self._referenced
 
+    def parmTemplate(self):
+        return Mock(**{"type.return_value": "String", "stringType.return_value": "Regular"})
+
+    def isLocked(self):
+        return False
+
+    def evalAsNodes(self):
+        return []
+
+    def name(self):
+        return self._path.rsplit("/", 1)[-1]
+
     def keyframes(self):
         return self._keyframes
 
@@ -241,150 +258,13 @@ class _FakeExportParm:
         self._eval = expression
 
     def deleteAllKeyframes(self):
+        # Removes the parm's channel, which is also where a channel reference lives.
         self._keyframes = ()
+        self._expression = None
+        self._referenced = self
 
     def setKeyframes(self, keyframes):
         self._keyframes = tuple(keyframes)
-
-
-def test_export_render_usd_uses_neutral_hip_dir(tmp_path):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-
-    def _fake_render(verbose=False):
-        export_dir = Path(parms["savetodirectory_directory"].eval())
-        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
-        raise op_failed("blanked rendercommand")
-
-    rop.render.side_effect = _fake_render
-
-    with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(
-            submitter.hou,
-            "getenv",
-            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
-            create=True,
-        ),
-        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
-        patch.object(submitter.time, "time", return_value=1795441351.976),
-    ):
-        usd_path = _ods_export_render_usd("/stage/usdrender_rop1")
-
-    expected = (
-        tmp_path / "_ods_husk_export" / "usdrender_rop1" / "1795441351976" / "__render__.usd"
-    ).as_posix()
-    assert usd_path == expected
-    assert "ayon" not in Path(usd_path).parts
-    assert (
-        parms["savetodirectory_directory"].rawValue() == "$HOUDINI_TEMP_DIR/usd_renders/$RENDERID"
-    )
-    assert parms["rendercommand"].rawValue() == "husk"
-
-
-def _run_export_with_savedir(tmp_path, savedir):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-    parms["savetodirectory_directory"] = savedir
-
-    def _fake_render(verbose=False):
-        export_dir = Path(savedir.eval())
-        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
-        raise op_failed("blanked rendercommand")
-
-    rop.render.side_effect = _fake_render
-    with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(
-            submitter.hou,
-            "getenv",
-            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
-            create=True,
-        ),
-        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
-    ):
-        _ods_export_render_usd("/stage/usdrender_rop1")
-
-
-@pytest.mark.parametrize("two_step", [False, True], ids=["direct-reference", "two-step-chain"])
-def test_export_render_usd_restores_referenced_parm(tmp_path, two_step):
-    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
-    middle = None
-    if two_step:
-        middle = _FakeExportParm(
-            "/stage/usdrender_rop1/path_mid", 'chs("../path_layer")', referenced=final
-        )
-        savedir = _FakeExportParm(
-            "/stage/usdrender_rop1/savetodirectory_directory",
-            'chs("../path_mid")',
-            referenced=middle,
-        )
-    else:
-        savedir = _FakeExportParm(
-            "/stage/usdrender_rop1/savetodirectory_directory",
-            'chs("../path_layer")',
-            referenced=final,
-        )
-    original_reference = savedir.rawValue()
-
-    _run_export_with_savedir(tmp_path, savedir)
-
-    assert savedir.rawValue() == original_reference
-    if middle is not None:
-        assert middle.rawValue() == 'chs("../path_layer")'
-    assert final.rawValue() == "$HIP/render/beauty.usd"
-    assert final.set_calls[-1] == ("$HIP/render/beauty.usd", False)
-
-
-def test_export_render_usd_restores_referenced_expression_and_language(tmp_path):
-    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
-    final._expression = '$HIP/render/$HIPNAME/"beauty.usd"'
-    final._expression_language = "hscript-sentinel"
-    savedir = _FakeExportParm(
-        "/stage/usdrender_rop1/savetodirectory_directory",
-        'chs("../path_layer")',
-        referenced=final,
-    )
-
-    _run_export_with_savedir(tmp_path, savedir)
-
-    assert final.set_expression_calls == [('$HIP/render/$HIPNAME/"beauty.usd"', "hscript-sentinel")]
-
-
-def test_export_render_usd_restores_referenced_keyframes(tmp_path):
-    final = _FakeExportParm("/stage/usdrender_rop1/path_layer", "$HIP/render/beauty.usd")
-    final._keyframes = ("key-at-1", "key-at-10")
-    savedir = _FakeExportParm(
-        "/stage/usdrender_rop1/savetodirectory_directory",
-        'chs("../path_layer")',
-        referenced=final,
-    )
-
-    _run_export_with_savedir(tmp_path, savedir)
-
-    assert final.keyframes() == ("key-at-1", "key-at-10")
-
-
-def test_export_render_usd_falls_back_to_ayon_driver_path(tmp_path):
-    rop, _parms, _op_failed = _make_rop_for_export("renderLightingMain")
-    legacy = (
-        tmp_path
-        / "ayon"
-        / "renderLightingMain"
-        / "usd"
-        / "shot_v001"
-        / "renderLightingMain"
-        / "__render__.usd"
-    )
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("#usda 1.0\n", encoding="utf-8")
-
-    env = {"HIP": str(tmp_path), "HIPNAME": "shot_v001"}
-    with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(submitter.hou, "getenv", side_effect=lambda k: env.get(k, ""), create=True),
-    ):
-        usd_path = _ods_export_render_usd("/out/renderLightingMain")
-
-    assert usd_path == legacy.as_posix()
 
 
 def test_husk_step_runs_wrapper_with_rules_file_and_renderer_first():
@@ -1193,40 +1073,6 @@ def test_get_job_template_husk_single_product_uses_o_without_override_layer():
 # --- issue 39: the export must hold every frame of the job ------------------------------------
 
 
-def test_export_render_usd_renders_all_frames_in_one_process(tmp_path):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-    off = Mock()
-    state = {"raw": "off", "eval": 0}
-    off.rawValue.side_effect = lambda: state["raw"]
-    off.eval.side_effect = lambda: state["eval"]
-    off.set.side_effect = lambda v: state.update(raw=v, eval=v)
-    parms["allframesatonce"] = off
-    seen_during_render = []
-
-    def _fake_render(verbose=False):
-        seen_during_render.append(parms["allframesatonce"].eval())
-        export_dir = Path(parms["savetodirectory_directory"].eval())
-        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
-        raise op_failed("blanked rendercommand")
-
-    rop.render.side_effect = _fake_render
-
-    with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(
-            submitter.hou,
-            "getenv",
-            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
-            create=True,
-        ),
-        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
-    ):
-        _ods_export_render_usd("/stage/usdrender_rop1")
-
-    assert seen_during_render == [1]
-    assert parms["allframesatonce"].rawValue() == "off"
-
-
 @pytest.mark.parametrize(
     ("meta", "start", "end"),
     [
@@ -1327,41 +1173,6 @@ def test_check_export_frame_range_is_silent_when_the_range_covers_the_job(capsys
     )
 
     assert capsys.readouterr().out == ""
-
-
-def test_export_render_usd_passes_frame_range_and_restores_trange(tmp_path):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-    trange = Mock()
-    state = {"raw": "stage", "eval": 3}
-    trange.rawValue.side_effect = lambda: state["raw"]
-    trange.eval.side_effect = lambda: state["eval"]
-    trange.evalAsString.side_effect = lambda: state["raw"]
-    trange.set.side_effect = lambda v: state.update(raw=v, eval=v)
-    parms["trange"] = trange
-    seen: list[tuple] = []
-
-    def _fake_render(*, frame_range=None, verbose=False):
-        seen.append((parms["trange"].eval(), frame_range))
-        export_dir = Path(parms["savetodirectory_directory"].eval())
-        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
-        raise op_failed("blanked rendercommand")
-
-    rop.render.side_effect = _fake_render
-
-    with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(
-            submitter.hou,
-            "getenv",
-            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
-            create=True,
-        ),
-        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
-    ):
-        _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(101, 105, 2))
-
-    assert seen == [(1, (101, 105, 2))]
-    assert parms["trange"].rawValue() == "stage"
 
 
 def test_check_export_frame_range_uses_last_scheduled_step_frame():
@@ -1491,23 +1302,97 @@ def test_headless_husk_exports_and_schedules_from_deadline_rop_plan(capsys):
     assert "resolved 2 husk step(s), 4 task(s)." in stdout
 
 
-def test_export_render_usd_leaves_non_stage_trange_untouched(tmp_path):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-    trange = Mock()
-    trange.evalAsString.return_value = "off"
-    parms["trange"] = trange
-    seen_ranges: list = []
+_PARM_TYPES = types.SimpleNamespace(
+    Button="Button",
+    Data="Data",
+    Folder="Folder",
+    FolderSet="FolderSet",
+    Label="Label",
+    Separator="Separator",
+    String="String",
+)
+_STRING_TYPES = types.SimpleNamespace(NodeReference="NodeReference", NodeReferenceList="NodeList")
+
+
+def _patched_parm_types():
+    return (
+        patch.object(submitter.hou, "parmTemplateType", _PARM_TYPES, create=True),
+        patch.object(submitter.hou, "stringParmType", _STRING_TYPES, create=True),
+    )
+
+
+def _export_with_copy(tmp_path, copy, op_failed, frame_range=None, lopoutput_eval=""):
+    """Run ``_ods_export_render_usd`` with ``copy`` as the temporary export ROP.
+
+    Returns ``(usd_path, artist_rop, network)``. The artist's ROP is a Mock whose parms must
+    never be changed.
+    """
+    artist = Mock()
+    artist.name.return_value = copy.name()
+    artist.parm.return_value.eval.return_value = lopoutput_eval
+    network = Mock()
+    with (
+        patch.object(submitter.hou, "node", return_value=artist),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter, "_ods_export_rop_copy", return_value=(network, copy)) as make_copy,
+    ):
+        usd_path = _ods_export_render_usd("/stage/usdrender_rop1", frame_range=frame_range)
+    make_copy.assert_called_once_with(artist)
+    return usd_path, artist, network
+
+
+def _write_export(parms, op_failed):
+    """Fake render(): write the export where the copy's Save to Directory points."""
 
     def _fake_render(*, frame_range=None, verbose=False):
-        seen_ranges.append(frame_range)
         export_dir = Path(parms["savetodirectory_directory"].eval())
         (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
         raise op_failed("blanked rendercommand")
 
-    rop.render.side_effect = _fake_render
+    return _fake_render
+
+
+def _assert_never_changed(artist):
+    for method in ("set", "setExpression", "deleteAllKeyframes", "setKeyframes", "lock"):
+        getattr(artist.parm.return_value, method).assert_not_called()
+
+
+def test_export_render_usd_exports_from_the_copy_to_a_neutral_hip_dir(tmp_path):
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    copy.render.side_effect = _write_export(parms, op_failed)
+
+    with patch.object(submitter.time, "time", return_value=1795441351.976):
+        usd_path, artist, network = _export_with_copy(tmp_path, copy, op_failed)
+
+    expected = (
+        tmp_path / "_ods_husk_export" / "usdrender_rop1" / "1795441351976" / "__render__.usd"
+    ).as_posix()
+    assert usd_path == expected
+    assert "ayon" not in Path(usd_path).parts
+    # The export parms are set on the copy only; the copy is deleted afterwards.
+    assert parms["savetodirectory_directory"].rawValue() == Path(expected).parent.as_posix()
+    assert parms["rendercommand"].rawValue() == ""
+    assert parms["husk_debug"].rawValue() == 0
+    _assert_never_changed(artist)
+    artist.render.assert_not_called()
+    network.destroy.assert_called_once_with()
+
+
+def test_export_render_usd_deletes_the_copy_when_the_export_fails(tmp_path):
+    copy, _parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    copy.render.side_effect = RuntimeError("cook failed")
+    artist = Mock()
+    artist.name.return_value = "usdrender_rop1"
+    network = Mock()
 
     with (
-        patch.object(submitter.hou, "node", return_value=rop),
+        patch.object(submitter.hou, "node", return_value=artist),
         patch.object(
             submitter.hou,
             "getenv",
@@ -1515,33 +1400,270 @@ def test_export_render_usd_leaves_non_stage_trange_untouched(tmp_path):
             create=True,
         ),
         patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter, "_ods_export_rop_copy", return_value=(network, copy)),
     ):
-        _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
+        with pytest.raises(RuntimeError, match="cook failed"):
+            _ods_export_render_usd("/stage/usdrender_rop1")
 
-    assert seen_ranges == [(4, 6, 1)]
-    trange.set.assert_not_called()
+    network.destroy.assert_called_once_with()
+    _assert_never_changed(artist)
 
 
-def test_export_render_usd_names_rop_when_stage_trange_is_locked(tmp_path):
-    rop, parms, op_failed = _make_rop_for_export("usdrender_rop1")
-    perm_error = type("PermissionError", (Exception,), {})
-    trange = Mock()
-    trange.evalAsString.return_value = "stage"
-    trange.rawValue.return_value = "stage"
-    trange.eval.return_value = 3
-    trange.set.side_effect = perm_error("locked")
-    parms["trange"] = trange
+def test_export_render_usd_renders_all_frames_in_one_process(tmp_path):
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1", allframesatonce=("off", 0))
+    seen_during_render = []
+    write = _write_export(parms, op_failed)
+
+    def _fake_render(**kwargs):
+        seen_during_render.append(parms["allframesatonce"].eval())
+        write(**kwargs)
+
+    copy.render.side_effect = _fake_render
+
+    _export_with_copy(tmp_path, copy, op_failed)
+
+    assert seen_during_render == [1]
+
+
+def test_export_render_usd_switches_the_copy_out_of_from_stage_mode(tmp_path):
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1", trange=("stage", 3))
+    seen: list[tuple] = []
+    write = _write_export(parms, op_failed)
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen.append((parms["trange"].eval(), frame_range))
+        write(frame_range=frame_range, verbose=verbose)
+
+    copy.render.side_effect = _fake_render
+
+    _, artist, _ = _export_with_copy(tmp_path, copy, op_failed, frame_range=(101, 105, 2))
+
+    assert seen == [(1, (101, 105, 2))]
+    _assert_never_changed(artist)
+
+
+def test_export_render_usd_leaves_a_non_stage_trange_alone(tmp_path):
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1", trange=("off", 0))
+    seen: list = []
+    write = _write_export(parms, op_failed)
+
+    def _fake_render(*, frame_range=None, verbose=False):
+        seen.append(frame_range)
+        write(frame_range=frame_range, verbose=verbose)
+
+    copy.render.side_effect = _fake_render
+
+    _export_with_copy(tmp_path, copy, op_failed, frame_range=(4, 6, 1))
+
+    assert seen == [(4, 6, 1)]
+    parms["trange"].set.assert_not_called()
+
+
+def test_export_render_usd_unlocks_a_locked_trange_on_the_copy(tmp_path):
+    # A parm lock on the artist's trange used to stop the From Stage export. The copy's
+    # parm lock can be released, since the copy is ours.
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1", trange=("stage", 3))
+    parms["trange"].isLocked.return_value = True
+    copy.render.side_effect = _write_export(parms, op_failed)
+
+    _export_with_copy(tmp_path, copy, op_failed, frame_range=(4, 6, 1))
+
+    parms["trange"].lock.assert_called_once_with(False)
+    assert parms["trange"].rawValue() == 1
+
+
+def test_export_render_usd_falls_back_to_ayon_driver_path(tmp_path):
+    copy, _parms, op_failed = _make_rop_for_export("renderLightingMain")
+    legacy = (
+        tmp_path
+        / "ayon"
+        / "renderLightingMain"
+        / "usd"
+        / "shot_v001"
+        / "renderLightingMain"
+        / "__render__.usd"
+    )
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("#usda 1.0\n", encoding="utf-8")
+    env = {"HIP": str(tmp_path), "HIPNAME": "shot_v001"}
+    artist = Mock()
+    artist.name.return_value = "renderLightingMain"
+    artist.parm.return_value.eval.return_value = ""
 
     with (
-        patch.object(submitter.hou, "node", return_value=rop),
-        patch.object(
-            submitter.hou,
-            "getenv",
-            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
-            create=True,
-        ),
-        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
-        patch.object(submitter.hou, "PermissionError", perm_error, create=True),
+        patch.object(submitter.hou, "node", return_value=artist),
+        patch.object(submitter.hou, "getenv", side_effect=lambda k: env.get(k, ""), create=True),
+        patch.object(submitter, "_ods_export_rop_copy", return_value=(Mock(), copy)),
     ):
-        with pytest.raises(NonValidInputError, match="/stage/usdrender_rop1.*locked"):
-            _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
+        usd_path = _ods_export_render_usd("/out/renderLightingMain")
+
+    assert usd_path == legacy.as_posix()
+
+
+def test_export_set_drops_a_reference_on_the_copy_instead_of_writing_through(tmp_path):
+    # The copy's Save to Directory still references the artist's HDA parm. Setting it must
+    # change the copy's parm, not the HDA parm (the #67 bug).
+    hda_parm = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    savedir = _FakeExportParm(
+        "/out/ods_husk_export/usdrender_rop1/savetodirectory_directory",
+        'chs("/stage/wrap/path_layer")',
+        referenced=hda_parm,
+    )
+    parms["savetodirectory_directory"] = savedir
+    copy.render.side_effect = _write_export(parms, op_failed)
+
+    _export_with_copy(tmp_path, copy, op_failed)
+
+    assert hda_parm.set_calls == []
+    assert hda_parm.rawValue() == "$HIP/render/beauty.usd"
+    assert savedir.getReferencedParm() is savedir
+
+
+def _bake(copy_parm, src_parm):
+    with _patched_parm_types()[0], _patched_parm_types()[1]:
+        submitter._ods_bake_parm(copy_parm, src_parm)
+
+
+def _broken_copy_parm(name):
+    """The copy's parm after copyNodesTo: its relative reference resolves to nothing."""
+    missing = _FakeExportParm("/out/ods_husk_export/path_layer", "")
+    return _FakeExportParm(
+        "/out/ods_husk_export/usdrender_rop1/" + name, 'chs("../path_layer")', referenced=missing
+    )
+
+
+def _assert_untouched(*parms):
+    for parm in parms:
+        assert parm.set_calls == [], parm.path()
+        assert parm.set_expression_calls == [], parm.path()
+
+
+@pytest.mark.parametrize("two_step", [False, True], ids=["direct-reference", "two-step-chain"])
+def test_bake_reads_a_referenced_parm_without_writing_it(two_step):
+    final = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
+    middle = None
+    target = final
+    if two_step:
+        middle = _FakeExportParm("/stage/wrap/path_mid", 'chs("path_layer")', referenced=final)
+        target = middle
+    src = _FakeExportParm(
+        "/stage/wrap/usdrender_rop1/lopoutput", 'chs("../path_mid")', referenced=target
+    )
+    copy_parm = _broken_copy_parm("lopoutput")
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.eval() == "$HIP/render/beauty.usd"
+    assert copy_parm.getReferencedParm() is copy_parm
+    _assert_untouched(*(p for p in (src, middle, final) if p is not None))
+
+
+def test_bake_leaves_the_artists_expression_and_language_alone():
+    final = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
+    final._expression = "from pipeline import paths; return paths.render_layer()"
+    final._expression_language = "python-sentinel"
+    src = _FakeExportParm("/stage/wrap/usdrender_rop1/lopoutput", "", referenced=final)
+    copy_parm = _broken_copy_parm("lopoutput")
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.eval() == "$HIP/render/beauty.usd"
+    assert final.expression() == "from pipeline import paths; return paths.render_layer()"
+    assert final.expressionLanguage() == "python-sentinel"
+    _assert_untouched(src, final)
+
+
+def test_bake_leaves_the_artists_keyframes_alone():
+    final = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
+    final._keyframes = ("key-at-1", "key-at-10")
+    src = _FakeExportParm("/stage/wrap/usdrender_rop1/lopoutput", "", referenced=final)
+    copy_parm = _broken_copy_parm("lopoutput")
+
+    _bake(copy_parm, src)
+
+    assert final.keyframes() == ("key-at-1", "key-at-10")
+    _assert_untouched(src, final)
+
+
+def test_bake_keeps_a_value_that_already_matches():
+    src = _FakeExportParm("/stage/rop/husk_debug", "off")
+    copy_parm = _FakeExportParm("/out/ods_husk_export/rop/husk_debug", "off")
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.set_calls == []
+
+
+def test_bake_makes_node_paths_absolute():
+    target = Mock(**{"path.return_value": "/stage/wrap/karma_settings"})
+    src = Mock()
+    src.parmTemplate.return_value = Mock(
+        **{"type.return_value": "String", "stringType.return_value": "NodeReference"}
+    )
+    src.evalAsNodes.return_value = [target]
+    copy_parm = Mock(**{"evalAsNodes.return_value": [], "isLocked.return_value": False})
+
+    _bake(copy_parm, src)
+
+    copy_parm.deleteAllKeyframes.assert_called_once_with()
+    copy_parm.set.assert_called_once_with("/stage/wrap/karma_settings")
+    src.set.assert_not_called()
+
+
+def test_bake_skips_buttons_and_folders():
+    for kind in ("Button", "Folder", "FolderSet", "Label", "Separator", "Data"):
+        src = Mock(**{"parmTemplate.return_value.type.return_value": kind})
+        copy_parm = Mock()
+
+        _bake(copy_parm, src)
+
+        copy_parm.set.assert_not_called()
+
+
+def _rop_for_copy(category):
+    rop = Mock()
+    rop.type.return_value.category.return_value = category
+    rop.parm.side_effect = lambda name: Mock(name="src_" + name)
+    return rop
+
+
+@pytest.mark.parametrize("lop", [True, False], ids=["lop-rop", "driver-rop"])
+def test_export_rop_copy_copies_into_a_temporary_network_under_out(lop):
+    lop_category, driver_category = object(), object()
+    rop = _rop_for_copy(lop_category if lop else driver_category)
+    copy = Mock()
+    copy.parms.return_value = [Mock(**{"name.return_value": "lopoutput"})]
+    out = Mock()
+    baked = []
+
+    with (
+        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
+        patch.object(submitter.hou, "node", return_value=out),
+        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True) as copy_to,
+        patch.object(submitter, "_ods_bake_parm", lambda c, s: baked.append((c, s))),
+    ):
+        network, result = submitter._ods_export_rop_copy(rop)
+
+    out.createNode.assert_called_once_with("lopnet" if lop else "subnet", "ods_husk_export")
+    assert network is out.createNode.return_value
+    copy_to.assert_called_once_with([rop], network)
+    assert result is copy
+    assert [c.name() for c, _s in baked] == ["lopoutput"]
+
+
+def test_export_rop_copy_deletes_the_network_when_copying_fails():
+    rop = _rop_for_copy(object())
+    out = Mock()
+
+    with (
+        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: None, create=True),
+        patch.object(submitter.hou, "node", return_value=out),
+        patch.object(
+            submitter.hou, "copyNodesTo", side_effect=RuntimeError("no copy"), create=True
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="no copy"):
+            submitter._ods_export_rop_copy(rop)
+
+    out.createNode.return_value.destroy.assert_called_once_with()
