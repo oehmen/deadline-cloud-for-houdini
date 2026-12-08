@@ -1545,3 +1545,129 @@ def test_export_render_usd_names_rop_when_stage_trange_is_locked(tmp_path):
     ):
         with pytest.raises(NonValidInputError, match="/stage/usdrender_rop1.*locked"):
             _ods_export_render_usd("/stage/usdrender_rop1", frame_range=(4, 6, 1))
+
+
+class _LockedHdaParm(_FakeExportParm):
+    """Export parm on a ROP inside a locked HDA: set() fails while the HDA is locked."""
+
+    def __init__(self, path, raw, scene):
+        super().__init__(path, raw)
+        self._scene = scene
+
+    def node(self):
+        return self._scene["rop"]
+
+    def set(self, value, language=None, follow_parm_reference=True):
+        if self._scene["blocked"]:
+            raise self._scene["permission_error"]("Failed to modify node or parameter")
+        self._scene["events"].append(("set", self._path.rsplit("/", 1)[-1], value))
+        super().set(value, language, follow_parm_reference)
+
+
+def _locked_hda_export_scene(tmp_path, render_error=None):
+    perm_error = type("PermissionError", (Exception,), {})
+    op_failed = type("OperationFailed", (Exception,), {})
+    rop_path = "/stage/wrap/usdrender_rop1"
+    scene = {"locked": True, "blocked": True, "events": [], "permission_error": perm_error}
+    hda = Mock()
+    hda.path.return_value = "/stage/wrap"
+    hda.isLockedHDA.side_effect = lambda: scene["locked"]
+
+    def _unlock():
+        scene["locked"] = scene["blocked"] = False
+        scene["events"].append(("unlock",))
+
+    def _relock():
+        scene["locked"] = scene["blocked"] = True
+        scene["events"].append(("relock",))
+
+    hda.allowEditingOfContents.side_effect = _unlock
+    hda.matchCurrentDefinition.side_effect = _relock
+    rop = Mock()
+    rop.name.return_value = "usdrender_rop1"
+    rop.path.return_value = rop_path
+    scene["rop"] = rop
+    raw = {
+        "lopoutput": "$HIP/render/__render__.usd",
+        "savetodirectory_directory": "$HOUDINI_TEMP_DIR/usd_renders/$RENDERID",
+        "enableoutputprocessor_savetodirectory": "on",
+        "husk_debug": "off",
+        "allframesatonce": "off",
+        "rendercommand": "husk",
+    }
+    parms = {
+        name: _LockedHdaParm(f"{rop_path}/{name}", value, scene) for name, value in raw.items()
+    }
+    rop.parm.side_effect = parms.get
+
+    def _fake_render(verbose=False):
+        if render_error is not None:
+            raise render_error
+        export_dir = Path(parms["savetodirectory_directory"].eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    rop.render.side_effect = _fake_render
+    nodes = {
+        rop_path: rop,
+        "/stage": Mock(**{"isLockedHDA.return_value": False}),
+        "/stage/wrap": hda,
+    }
+    patches = (
+        patch.object(submitter.hou, "node", side_effect=nodes.get),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "PermissionError", perm_error, create=True),
+    )
+    return rop_path, scene, raw, parms, patches
+
+
+def test_export_render_usd_unlocks_a_locked_hda_and_locks_it_again(tmp_path):
+    rop_path, scene, raw, parms, patches = _locked_hda_export_scene(tmp_path)
+
+    with patches[0], patches[1], patches[2], patches[3]:
+        usd_path = _ods_export_render_usd(rop_path)
+
+    assert Path(usd_path).is_file()
+    events = scene["events"]
+    # Unlocked once, before the first change; locked again after every parm is restored.
+    assert events[0] == ("unlock",)
+    assert events.count(("unlock",)) == 1
+    assert events[-1] == ("relock",)
+    assert events.count(("relock",)) == 1
+    assert scene["locked"] is True
+    for name, value in raw.items():
+        assert parms[name].rawValue() == value, name
+
+
+def test_export_render_usd_locks_the_hda_again_when_the_export_fails(tmp_path):
+    rop_path, scene, raw, parms, patches = _locked_hda_export_scene(
+        tmp_path, render_error=RuntimeError("cook failed")
+    )
+
+    with patches[0], patches[1], patches[2], patches[3]:
+        with pytest.raises(RuntimeError, match="cook failed"):
+            _ods_export_render_usd(rop_path)
+
+    assert scene["events"][-1] == ("relock",)
+    assert scene["locked"] is True
+    for name, value in raw.items():
+        assert parms[name].rawValue() == value, name
+
+
+def test_export_render_usd_does_not_unlock_an_editable_rop(tmp_path):
+    rop_path, scene, _raw, _parms, patches = _locked_hda_export_scene(tmp_path)
+    # The ROP is in the HDA's Editable Nodes: its parms can be set while the HDA stays locked.
+    scene["blocked"] = False
+
+    with patches[0], patches[1], patches[2], patches[3]:
+        _ods_export_render_usd(rop_path)
+
+    assert ("unlock",) not in scene["events"]
+    assert ("relock",) not in scene["events"]
+    assert scene["locked"] is True

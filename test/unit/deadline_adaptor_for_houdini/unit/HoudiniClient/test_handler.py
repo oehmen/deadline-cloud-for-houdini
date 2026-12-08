@@ -457,3 +457,98 @@ class TestRemapLopFilePaths:
         out, _ = capfd.readouterr()
         assert "Skipping LOP parm /stage/node/filepath1" in out
         assert "/src/asset.usd -> /dest/asset.usd" in out
+
+
+class TestRenderNodeInLockedHda:
+    """A render ROP inside a locked HDA: the adaptor unlocks the HDA in its own session."""
+
+    @staticmethod
+    def _scene(hda_paths=("/stage/wrap",), locked=True):
+        """Build a ROP under ``hda_paths`` whose trange set() fails while any HDA is locked."""
+        events: list = []
+        nodes: dict = {"/stage": Mock(**{"isLockedHDA.return_value": False})}
+        hdas = []
+        for path in hda_paths:
+            state = {"locked": locked}
+            hda = Mock()
+            hda.path.return_value = path
+            hda.isLockedHDA.side_effect = lambda s=state: s["locked"]
+
+            def _unlock(s=state, p=path):
+                s["locked"] = False
+                events.append(("unlock", p))
+
+            hda.allowEditingOfContents.side_effect = _unlock
+            nodes[path] = hda
+            hdas.append((hda, state))
+
+        rop = Mock()
+        rop.path.return_value = hda_paths[-1] + "/usd_rop1"
+        rop.type().nameWithCategory.return_value = "Lop/usd_rop"
+        trange = Mock()
+        trange.path.return_value = rop.path() + "/trange"
+        trange.getReferencedParm.return_value = trange
+        trange.node.return_value = rop
+
+        def _set(value):
+            if any(s["locked"] for _hda, s in hdas):
+                raise hou.PermissionError("Failed to modify node or parameter")
+            events.append(("set", value))
+
+        trange.set.side_effect = _set
+        rop.parm.side_effect = lambda name: trange if name == "trange" else None
+        return rop, trange, nodes, events
+
+    @staticmethod
+    def _render(rop, nodes):
+        handler = HoudiniHandler()
+        handler.node = rop
+        hou.renderMethod.RopByRop = None
+        with patch.object(hou, "node", side_effect=nodes.get):
+            handler.start_render({"frame_range": {"start": 1, "end": 3, "step": 1}})
+
+    def test_unlocks_the_hda_and_sets_trange(self, capfd, monkeypatch):
+        monkeypatch.delenv("HOUDINI_PATHMAP", raising=False)
+        rop, trange, nodes, events = self._scene()
+
+        self._render(rop, nodes)
+
+        assert events == [("unlock", "/stage/wrap"), ("set", 1)]
+        rop.render.assert_called_once_with(
+            verbose=True, frame_range=(1, 3, 1), ignore_inputs=True, method=None
+        )
+        out, _ = capfd.readouterr()
+        assert "Unlocked HDA /stage/wrap in this render session" in out
+
+    def test_unlocks_nested_hdas_outermost_first(self, monkeypatch):
+        monkeypatch.delenv("HOUDINI_PATHMAP", raising=False)
+        rop, _trange, nodes, events = self._scene(("/stage/outer", "/stage/outer/inner"))
+
+        self._render(rop, nodes)
+
+        assert events == [
+            ("unlock", "/stage/outer"),
+            ("unlock", "/stage/outer/inner"),
+            ("set", 1),
+        ]
+
+    def test_leaves_an_unlocked_or_editable_rop_alone(self, monkeypatch):
+        monkeypatch.delenv("HOUDINI_PATHMAP", raising=False)
+        rop, _trange, nodes, events = self._scene(locked=False)
+
+        self._render(rop, nodes)
+
+        assert events == [("set", 1)]
+        nodes["/stage/wrap"].allowEditingOfContents.assert_not_called()
+
+    def test_reraises_when_no_locked_hda_blocks_the_parm(self, monkeypatch):
+        monkeypatch.delenv("HOUDINI_PATHMAP", raising=False)
+        rop, _trange, nodes, _events = self._scene()
+        # The parm is blocked by something else (e.g. a locked parm); nothing to unlock.
+        nodes["/stage/wrap"].isLockedHDA.side_effect = None
+        nodes["/stage/wrap"].isLockedHDA.return_value = False
+
+        with pytest.raises(hou.PermissionError):
+            self._render(rop, nodes)
+
+        rop.render.assert_not_called()

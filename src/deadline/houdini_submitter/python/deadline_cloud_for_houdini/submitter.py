@@ -788,6 +788,44 @@ def _unlock_node(rop_path: str) -> bool:
     return False
 
 
+def _ods_is_permission_error(exc: BaseException) -> bool:
+    """True if ``exc`` is a ``hou.PermissionError`` (raised when a locked HDA blocks a write)."""
+    permission_error = getattr(hou, "PermissionError", None)
+    return isinstance(permission_error, type) and isinstance(exc, permission_error)
+
+
+def _ods_locked_hdas_around(node: Any) -> list[Any]:
+    """Return the locked HDA instances that contain ``node``, outermost first."""
+    try:
+        path = node.path()
+    except AttributeError:
+        return []
+    if not isinstance(path, str) or not path.startswith("/"):
+        return []
+    parts = path.strip("/").split("/")
+    locked = []
+    for i in range(1, len(parts)):
+        ancestor = hou.node("/" + "/".join(parts[:i]))
+        if ancestor is not None and ancestor.isLockedHDA():
+            locked.append(ancestor)
+    return locked
+
+
+def _ods_needs_unlock_for_farm(rop: hou.Node) -> bool:
+    """True if a hython render on the farm would change ``rop`` inside a locked HDA.
+
+    The adaptor sets parms on the render ROP (frame range, output paths). That works when the
+    ROP is marked editable in the HDA (Editable Nodes). The husk path doesn't need this check:
+    ``_ods_export_render_usd`` unlocks the HDA only for the export and locks it again.
+    """
+    if not _is_node_locked(rop.path()):
+        return False
+    try:
+        return not bool(rop.isEditableInsideLockedHDA())
+    except AttributeError:
+        return True
+
+
 def _apply_host_requirements(
     steps: list[dict[str, Any]], host_requirements: Optional[dict[str, Any]]
 ) -> None:
@@ -1009,6 +1047,10 @@ def _ods_export_render_usd(
             ``rop.render(frame_range=...)`` exports those exact frames even without
             authored stage time codes.
 
+    If the ROP sits inside a locked HDA, the HDAs that block a parm change are unlocked
+    for the export only. Once the parms are restored, ``matchCurrentDefinition()`` locks
+    them again, so the artist's scene keeps the locked HDA.
+
     Returns:
         The absolute path (forward slashes) of the exported ``__render__.usd``.
         The render outputs are read from it by ``_ods_render_products_from_usd``.
@@ -1169,21 +1211,45 @@ def _ods_export_render_usd(
             except Exception:
                 pass
 
+    unlocked_hdas = []  # HDAs unlocked for this export, outermost first
+
+    def _set(parm, value):
+        # A locked HDA blocks changes to the nodes inside it. Unlock the HDAs around the
+        # parm that set() writes, for this export only; the finally block locks them again.
+        try:
+            parm.set(value)
+            return
+        except Exception as exc:
+            if not _ods_is_permission_error(exc):
+                raise
+            try:
+                locked = _ods_locked_hdas_around(_write_target(parm).node())
+            except Exception:
+                locked = []
+            if not locked:
+                raise
+        for hda in locked:
+            if hda.isLockedHDA():
+                hda.allowEditingOfContents()
+                unlocked_hdas.append(hda)
+                print(f"ODS: unlocked HDA {hda.path()} to export {rop_path}; locking it again.")
+        parm.set(value)
+
     saved = []  # list of (parm, raw, eval) remembered BEFORE mutation
     try:
         if savedir is not None:
             saved.append(_remember(savedir))
-            savedir.set(export_dir)
+            _set(savedir, export_dir)
             if savedir_enable is not None:
                 saved.append(_remember(savedir_enable))
-                savedir_enable.set(1)
+                _set(savedir_enable, 1)
         else:
             # Older/alternate ROPs with no savetodirectory: steer lopoutput directly.
             saved.append(_remember(lopoutput_parm))
-            lopoutput_parm.set(export_usd)
+            _set(lopoutput_parm, export_usd)
         if husk_debug is not None:
             saved.append(_remember(husk_debug))
-            husk_debug.set(0)
+            _set(husk_debug, 0)
         # "Render All Frames With a Single Process": with it off, the ROP exports and
         # renders one frame at a time, so the blanked render command below fails after
         # the FIRST frame and frames 2..N are never exported (every task would then
@@ -1191,7 +1257,7 @@ def _ods_export_render_usd(
         # USD file before it tries to launch the render command.
         if allframesatonce is not None:
             saved.append(_remember(allframesatonce))
-            allframesatonce.set(1)
+            _set(allframesatonce, 1)
         # Blank the husk render command so the render stage CANNOT launch husk. The
         # usdrender ROP still writes its thin, self-contained __render__.usd during the
         # export pre-pass (references on-share assets, ~KB, no in-memory anon layers);
@@ -1204,8 +1270,10 @@ def _ods_export_render_usd(
             # while exporting, matching the stock Hython adaptor (houdini_handler.py).
             saved.append(_remember(trange))
             try:
-                trange.set(1)
-            except hou.PermissionError as exc:
+                _set(trange, 1)
+            except Exception as exc:
+                if not _ods_is_permission_error(exc):
+                    raise
                 raise NonValidInputError(
                     f"USD Render ROP {rop_path} uses Render Frame Range From Stage, and its "
                     "'trange' parameter is locked so the husk submitter cannot switch it to "
@@ -1214,7 +1282,7 @@ def _ods_export_render_usd(
                 ) from exc
         if rendercommand is not None:
             saved.append(_remember(rendercommand))
-            rendercommand.set("")
+            _set(rendercommand, "")
         try:
             if frame_range is not None:
                 rop.render(frame_range=frame_range, verbose=False)
@@ -1229,6 +1297,16 @@ def _ods_export_render_usd(
         # referenced parm, the first saved (pre-export) state must win.
         for entry in reversed(saved):
             _restore(entry)
+        # Lock the HDAs again, innermost first. matchCurrentDefinition() also resets
+        # their non-editable contents to the definition, which is what they held before.
+        for hda in reversed(unlocked_hdas):
+            try:
+                hda.matchCurrentDefinition()
+            except Exception as exc:
+                print(
+                    f"ODS: could not lock HDA {hda.path()} again after the husk export: "
+                    f"{exc}. Run Match Current Definition on it before saving the scene."
+                )
 
     usd_path = None
     if os.path.isfile(export_usd):
@@ -2328,10 +2406,12 @@ def _run_pre_submission_checks(
     guarantees they are enforced consistently by both paths (and on every submission from the
     long-lived panel), rather than only by the ROP button.
 
-    The checks prompt the user to resolve locked input ROPs (for example Karma), refresh the parsed
-    file references when the hip file is missing from them, and save unsaved scene changes before
-    the job bundle is built and uploaded. Each prompt is skipped when the corresponding
-    ``auto_unlock_rops`` / ``auto_parse_hip`` / ``auto_save_hip`` toggle is enabled.
+    The checks prompt the user to unlock HDAs around render ROPs that a hython render on the farm
+    can't change (see ``_ods_needs_unlock_for_farm``; husk mode and ROPs marked editable in the
+    HDA skip this), refresh the parsed file references when the hip file is missing from them,
+    and save unsaved scene changes before the job bundle is built and uploaded. Each prompt is
+    skipped when the corresponding ``auto_unlock_rops`` / ``auto_parse_hip`` / ``auto_save_hip``
+    toggle is enabled.
 
     The ``auto_*`` keyword arguments carry the user's *current* choices from the dialog's Scene
     Settings tab. They must be passed because the dialog only writes those toggles back to the node
@@ -2365,31 +2445,42 @@ def _run_pre_submission_checks(
             "The AWS Deadline Cloud render node (ROP) must have an input ROP specified to submit a job"
         )
 
-    # check for locked rops, Karma for example
+    if use_husk is None:
+        use_husk = _ods_use_husk(node)
+
+    # Check for ROPs inside locked HDAs that a hython render on the farm can't change. Husk
+    # mode skips this: the export unlocks the HDA for the export only and locks it again.
     locked_rops = []
-    for n in all_inputs:
+    if not use_husk:
+        for n in all_inputs:
 
-        # Check for and follow any fetch nodes
-        n = _follow_fetch_nodes(n)
+            # Check for and follow any fetch nodes
+            n = _follow_fetch_nodes(n)
 
-        node_path = n.path()
-        if _is_node_locked(node_path):
-            locked_rops.append(node_path)
+            if _ods_needs_unlock_for_farm(n):
+                locked_rops.append(n.path())
 
     if locked_rops:
         auto_unlock = _toggle(auto_unlock_rops, "auto_unlock_rops")
         if not auto_unlock:
             buttons = (
-                "Unlock and save",
-                "Always unlock and save",
-                "Ignore",
+                "Unlock HDA and save scene",
+                "Always unlock and save scene",
+                "Submit without unlocking",
                 "Cancel",
             )
             unlock_choice = hou.ui.displayMessage(
-                "Locked ROPs found in network",
-                title="Warning",
+                "These render ROPs are inside locked HDAs. The farm render sets parameters "
+                "on them, such as the frame range, and a locked HDA can block that.\n\n"
+                "Unlocking saves the scene (.hip) with the HDA unlocked. The HDA then stops "
+                "following updates to its definition until you run Match Current Definition "
+                "on it. To avoid unlocking, add the ROP to the HDA's Editable Nodes, or "
+                "render USD Render ROPs with husk.",
+                severity=hou.severityType.Warning,
+                title="Deadline Cloud Job Submission",
                 buttons=buttons,
                 details="\n".join(locked_rops),
+                details_expanded=True,
             )
             if unlock_choice == 3:
                 raise UserInitiatedCancel("Submission canceled.")
@@ -2407,8 +2498,6 @@ def _run_pre_submission_checks(
                 _unlock_node(n)
             hou.hipFile.save()
 
-    if use_husk is None:
-        use_husk = _ods_use_husk(node)
     if not use_husk:
         asset_references = _get_evaluated_asset_references(node, use_husk=False)
         hip_file = _get_hip_file()

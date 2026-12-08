@@ -703,3 +703,92 @@ def test_submit_callback_shows_dependency_warnings_on_the_modal_dialog(monkeypat
     message.setIcon.assert_called_once_with(qtwidgets.QMessageBox.Warning)
     message.setDetailedText.assert_called_once_with(warnings[0])
     message.exec_.assert_called_once_with()
+
+
+def _run_checks_for_rop_in_locked_hda(monkeypatch, *, use_husk, editable, choice=2):
+    """Run the pre-submission checks for one ROP inside a locked HDA.
+
+    Returns the unlock prompts shown, the ``_unlock_node`` mock and the ``hou.hipFile`` mock.
+    """
+    from deadline.client.job_bundle.submission import AssetReferences
+    from deadline.houdini_submitter.python.deadline_cloud_for_houdini import submitter
+
+    node, _parms = _mock_node_with_parms()
+    rop = Mock()
+    rop.path.return_value = "/stage/wrap/usd_rop1"
+    rop.isEditableInsideLockedHDA.return_value = editable
+    node.inputAncestors.return_value = [rop]
+    monkeypatch.setattr(submitter, "_follow_fetch_nodes", lambda n: n)
+    monkeypatch.setattr(submitter, "_is_node_locked", lambda path: path.startswith("/stage/wrap/"))
+    unlock = Mock(return_value=True)
+    monkeypatch.setattr(submitter, "_unlock_node", unlock)
+    monkeypatch.setattr(submitter, "_get_hip_file", lambda: "/project/scene.hip")
+    monkeypatch.setattr(
+        submitter,
+        "_get_evaluated_asset_references",
+        Mock(return_value=AssetReferences(input_filenames={"/project/scene.hip"})),
+    )
+    hip_file = Mock(**{"hasUnsavedChanges.return_value": False})
+    monkeypatch.setattr(submitter.hou, "hipFile", hip_file)
+    display = Mock(return_value=choice)
+    monkeypatch.setattr(submitter.hou, "ui", Mock(displayMessage=display))
+
+    submitter._run_pre_submission_checks(
+        node, use_husk=use_husk, auto_unlock_rops=False, auto_parse_hip=False
+    )
+
+    # Any prompt that lists the ROP, whatever its wording.
+    prompts = [
+        c for c in display.call_args_list if "/stage/wrap/usd_rop1" in str(c.kwargs.get("details"))
+    ]
+    return prompts, unlock, hip_file
+
+
+@pytest.mark.parametrize("editable", [False, True])
+def test_locked_hda_prompt_is_skipped_in_husk_mode(monkeypatch, editable):
+    # The husk export unlocks the HDA for the export only, so there is nothing to ask.
+    prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
+        monkeypatch, use_husk=True, editable=editable
+    )
+
+    assert prompts == []
+    unlock.assert_not_called()
+    hip_file.save.assert_not_called()
+
+
+def test_locked_hda_prompt_is_skipped_for_an_editable_rop(monkeypatch):
+    prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
+        monkeypatch, use_husk=False, editable=True
+    )
+
+    assert prompts == []
+    unlock.assert_not_called()
+    hip_file.save.assert_not_called()
+
+
+def test_locked_hda_prompt_names_the_rop_and_says_it_saves_the_scene(monkeypatch):
+    prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
+        monkeypatch, use_husk=False, editable=False, choice=2
+    )
+
+    (prompt,) = prompts
+    assert prompt.kwargs["details"] == "/stage/wrap/usd_rop1"
+    assert prompt.kwargs["buttons"] == (
+        "Unlock HDA and save scene",
+        "Always unlock and save scene",
+        "Submit without unlocking",
+        "Cancel",
+    )
+    assert "saves the scene (.hip)" in prompt.args[0]
+    # "Submit without unlocking" leaves the scene alone.
+    unlock.assert_not_called()
+    hip_file.save.assert_not_called()
+
+
+def test_locked_hda_prompt_unlock_saves_the_scene(monkeypatch):
+    _prompts, unlock, hip_file = _run_checks_for_rop_in_locked_hda(
+        monkeypatch, use_husk=False, editable=False, choice=0
+    )
+
+    unlock.assert_called_once_with("/stage/wrap/usd_rop1")
+    hip_file.save.assert_called_once_with()
