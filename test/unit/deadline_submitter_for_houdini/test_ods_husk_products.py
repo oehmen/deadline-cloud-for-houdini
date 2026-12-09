@@ -190,11 +190,13 @@ def _make_rop_for_export(rop_name="usdrender_rop1", **extra):
 class _FakeExportParm:
     """Minimal Parm test double with channel-reference following and state restore."""
 
-    def __init__(self, path, raw, referenced=None):
+    def __init__(self, path, raw, referenced=None, kind="String", time_dependent=False):
         self._path = path
         self._raw = raw
         self._eval = raw
         self._referenced = self if referenced is None else referenced
+        self._kind = kind
+        self._time_dependent = time_dependent
         self._keyframes = ()
         self._expression = None
         self._expression_language = None
@@ -213,18 +215,23 @@ class _FakeExportParm:
         return self._eval
 
     def getReferencedParm(self):
-        return self._referenced
+        # Like Houdini: the parm at the end of the whole reference chain.
+        parm = self
+        while parm._referenced is not parm:
+            parm = parm._referenced
+        return parm
 
     def parmTemplate(self):
-        return Mock(**{"type.return_value": "String", "stringType.return_value": "Regular"})
+        return Mock(**{"type.return_value": self._kind, "stringType.return_value": "Regular"})
 
     def isLocked(self):
         return False
 
-    def unexpandedString(self):
-        if self._expression is not None or self._referenced is not self:
-            raise RuntimeError("Parameter has an expression")
-        return self._raw
+    def isMultiParmParent(self):
+        return False
+
+    def isTimeDependent(self):
+        return self._time_dependent
 
     def evalAsNodes(self):
         return []
@@ -267,9 +274,6 @@ class _FakeExportParm:
         self._keyframes = ()
         self._expression = None
         self._referenced = self
-
-    def setKeyframes(self, keyframes):
-        self._keyframes = tuple(keyframes)
 
 
 def test_husk_step_runs_wrapper_with_rules_file_and_renderer_first():
@@ -1310,9 +1314,11 @@ def test_headless_husk_exports_and_schedules_from_deadline_rop_plan(capsys):
 _PARM_TYPES = types.SimpleNamespace(
     Button="Button",
     Data="Data",
+    Float="Float",
     Folder="Folder",
     FolderSet="FolderSet",
     Label="Label",
+    Ramp="Ramp",
     Separator="Separator",
     String="String",
 )
@@ -1324,6 +1330,9 @@ def _patched_parm_types():
         patch.object(submitter.hou, "parmTemplateType", _PARM_TYPES, create=True),
         patch.object(submitter.hou, "stringParmType", _STRING_TYPES, create=True),
         patch.object(submitter.hou, "Error", RuntimeError, create=True),
+        patch.object(
+            submitter.hou, "exprLanguage", types.SimpleNamespace(Python="python"), create=True
+        ),
     )
 
 
@@ -1364,11 +1373,6 @@ def _write_export(parms, op_failed):
     return _fake_render
 
 
-def _assert_never_changed(artist):
-    for method in ("set", "setExpression", "deleteAllKeyframes", "setKeyframes", "lock"):
-        getattr(artist.parm.return_value, method).assert_not_called()
-
-
 def test_export_render_usd_exports_from_the_copy_to_a_neutral_hip_dir(tmp_path):
     copy, parms, op_failed = _make_rop_for_export("usdrender_rop1")
     copy.render.side_effect = _write_export(parms, op_failed)
@@ -1385,7 +1389,6 @@ def test_export_render_usd_exports_from_the_copy_to_a_neutral_hip_dir(tmp_path):
     assert parms["savetodirectory_directory"].rawValue() == Path(expected).parent.as_posix()
     assert parms["rendercommand"].rawValue() == ""
     assert parms["husk_debug"].rawValue() == 0
-    _assert_never_changed(artist)
     artist.render.assert_not_called()
     network.destroy.assert_called_once_with()
 
@@ -1412,7 +1415,6 @@ def test_export_render_usd_deletes_the_copy_when_the_export_fails(tmp_path):
             _ods_export_render_usd("/stage/usdrender_rop1")
 
     network.destroy.assert_called_once_with()
-    _assert_never_changed(artist)
 
 
 def test_export_render_usd_renders_all_frames_in_one_process(tmp_path):
@@ -1442,10 +1444,9 @@ def test_export_render_usd_switches_the_copy_out_of_from_stage_mode(tmp_path):
 
     copy.render.side_effect = _fake_render
 
-    _, artist, _ = _export_with_copy(tmp_path, copy, op_failed, frame_range=(101, 105, 2))
+    _export_with_copy(tmp_path, copy, op_failed, frame_range=(101, 105, 2))
 
     assert seen == [(1, (101, 105, 2))]
-    _assert_never_changed(artist)
 
 
 def test_export_render_usd_leaves_a_non_stage_trange_alone(tmp_path):
@@ -1527,16 +1528,30 @@ def test_export_set_drops_a_reference_on_the_copy_instead_of_writing_through(tmp
 
 
 def _bake(copy_parm, src_parm):
-    types_patch, string_patch, error_patch = _patched_parm_types()
-    with types_patch, string_patch, error_patch:
+    patches = _patched_parm_types()
+    with patches[0], patches[1], patches[2], patches[3]:
         submitter._ods_bake_parm(copy_parm, src_parm)
 
 
-def _broken_copy_parm(name):
+def _reader(src):
+    """The expression the bake gives a copy parm that reads ``src``."""
+    return (f"hou.parm({src.path()!r}).evalAtFrame(hou.frame())", "python")
+
+
+def _run_reader(expression, parms, frame):
+    """Evaluate a reader expression with a fake ``hou`` that knows ``parms`` by path."""
+    fake_hou = types.SimpleNamespace(parm=lambda path: parms[path], frame=lambda: frame)
+    return eval(expression, {"hou": fake_hou})
+
+
+def _broken_copy_parm(name, kind="String"):
     """The copy's parm after copyNodesTo: its relative reference resolves to nothing."""
-    missing = _FakeExportParm("/out/ods_husk_export/path_layer", "")
+    missing = _FakeExportParm("/out/ods_husk_export/path_layer", "", kind=kind)
     return _FakeExportParm(
-        "/out/ods_husk_export/usdrender_rop1/" + name, 'chs("../path_layer")', referenced=missing
+        "/out/ods_husk_export/usdrender_rop1/" + name,
+        'chs("../path_layer")',
+        referenced=missing,
+        kind=kind,
     )
 
 
@@ -1561,34 +1576,71 @@ def test_bake_reads_a_referenced_parm_without_writing_it(two_step):
 
     _bake(copy_parm, src)
 
-    assert copy_parm.eval() == "$HIP/render/beauty.usd"
+    # The copy no longer references anything; it reads the artist's parm instead.
     assert copy_parm.getReferencedParm() is copy_parm
+    assert copy_parm.set_expression_calls == [_reader(src)]
     _assert_untouched(*(p for p in (src, middle, final) if p is not None))
 
 
-def test_bake_leaves_the_artists_expression_and_language_alone():
-    final = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
-    final._expression = "from pipeline import paths; return paths.render_layer()"
-    final._expression_language = "python-sentinel"
-    src = _FakeExportParm("/stage/wrap/usdrender_rop1/lopoutput", "", referenced=final)
-    copy_parm = _broken_copy_parm("lopoutput")
+def test_bake_reads_the_artists_parm_at_each_frame():
+    # A wrapper HDA parm $HIP/render/$OS/beauty.$F4.exr behind chs("../path"): $OS differs
+    # on the copy, so a value taken at one frame would give every frame the same file.
+    class _FrameValues(_FakeExportParm):
+        def evalAtFrame(self, frame):
+            return "/show/render/wrap/beauty.%04d.exr" % frame
+
+    src = _FrameValues(
+        "/stage/wrap/render1/outputimage", "/show/render/wrap/beauty.0001.exr", time_dependent=True
+    )
+    copy_parm = _broken_copy_parm("outputimage")
 
     _bake(copy_parm, src)
 
-    assert copy_parm.eval() == "$HIP/render/beauty.usd"
-    assert final.expression() == "from pipeline import paths; return paths.render_layer()"
-    assert final.expressionLanguage() == "python-sentinel"
-    _assert_untouched(src, final)
+    ((expression, language),) = copy_parm.set_expression_calls
+    assert language == "python"
+    parms = {src.path(): src}
+    assert [_run_reader(expression, parms, f) for f in (1, 2, 3)] == [
+        "/show/render/wrap/beauty.0001.exr",
+        "/show/render/wrap/beauty.0002.exr",
+        "/show/render/wrap/beauty.0003.exr",
+    ]
+    _assert_untouched(src)
 
 
-def test_bake_leaves_the_artists_keyframes_alone():
+def test_bake_reads_a_time_dependent_parm_even_when_it_matches_now():
+    src = _FakeExportParm("/stage/rop/f2", 10.0, kind="Float", time_dependent=True)
+    copy_parm = _FakeExportParm("/out/ods_husk_export/rop/f2", 10.0, kind="Float")
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.set_expression_calls == [_reader(src)]
+
+
+def test_bake_reads_a_referenced_number_parm():
+    hda_parm = _FakeExportParm("/stage/wrap/trange", 1, kind="Float")
+    src = _FakeExportParm(
+        "/stage/wrap/usdrender_rop1/trange", 'ch("../trange")', referenced=hda_parm, kind="Float"
+    )
+    copy_parm = _broken_copy_parm("trange", kind="Float")
+
+    _bake(copy_parm, src)
+
+    assert copy_parm.set_expression_calls == [_reader(src)]
+    _assert_untouched(src, hda_parm)
+
+
+def test_bake_leaves_the_artists_expression_and_keyframes_alone():
     final = _FakeExportParm("/stage/wrap/path_layer", "$HIP/render/beauty.usd")
+    final._expression = "from pipeline import paths; return paths.render_layer()"
+    final._expression_language = "python-sentinel"
     final._keyframes = ("key-at-1", "key-at-10")
     src = _FakeExportParm("/stage/wrap/usdrender_rop1/lopoutput", "", referenced=final)
     copy_parm = _broken_copy_parm("lopoutput")
 
     _bake(copy_parm, src)
 
+    assert final.expression() == "from pipeline import paths; return paths.render_layer()"
+    assert final.expressionLanguage() == "python-sentinel"
     assert final.keyframes() == ("key-at-1", "key-at-10")
     _assert_untouched(src, final)
 
@@ -1600,16 +1652,32 @@ def test_bake_keeps_a_value_that_already_matches():
     _bake(copy_parm, src)
 
     assert copy_parm.set_calls == []
+    assert copy_parm.set_expression_calls == []
 
 
-def test_bake_makes_node_paths_absolute():
-    target = Mock(**{"path.return_value": "/stage/wrap/karma_settings"})
-    src = Mock()
-    src.parmTemplate.return_value = Mock(
+def _node_path_parm(nodes=(), raises=None):
+    parm = Mock(**{"isMultiParmParent.return_value": False, "isLocked.return_value": False})
+    parm.parmTemplate.return_value = Mock(
         **{"type.return_value": "String", "stringType.return_value": "NodeReference"}
     )
-    src.evalAsNodes.return_value = [target]
-    copy_parm = Mock(**{"evalAsNodes.return_value": [], "isLocked.return_value": False})
+    if raises is not None:
+        parm.evalAsNodes.side_effect = raises
+    else:
+        parm.evalAsNodes.return_value = [Mock(**{"path.return_value": n}) for n in nodes]
+    return parm
+
+
+@pytest.mark.parametrize(
+    "copy_parm",
+    [
+        _node_path_parm(),
+        _node_path_parm(raises=RuntimeError("broken reference")),
+        _node_path_parm(raises=TypeError("not a node path")),
+    ],
+    ids=["resolves-elsewhere", "hou-error", "type-error"],
+)
+def test_bake_makes_node_paths_absolute(copy_parm):
+    src = _node_path_parm(["/stage/wrap/karma_settings"])
 
     _bake(copy_parm, src)
 
@@ -1618,22 +1686,97 @@ def test_bake_makes_node_paths_absolute():
     src.set.assert_not_called()
 
 
-def test_bake_skips_buttons_and_folders():
+def test_bake_leaves_the_copy_alone_when_the_artists_node_path_fails():
+    src = _node_path_parm(raises=TypeError("not a node path"))
+    copy_parm = _node_path_parm()
+
+    _bake(copy_parm, src)
+
+    copy_parm.set.assert_not_called()
+
+
+def test_bake_skips_buttons_folders_and_multiparm_counts():
     for kind in ("Button", "Folder", "FolderSet", "Label", "Separator", "Data"):
-        src = Mock(**{"parmTemplate.return_value.type.return_value": kind})
+        src = Mock(**{"isMultiParmParent.return_value": False})
+        src.parmTemplate.return_value.type.return_value = kind
         copy_parm = Mock()
 
         _bake(copy_parm, src)
 
         copy_parm.set.assert_not_called()
+        copy_parm.setExpression.assert_not_called()
+    count = Mock(**{"isMultiParmParent.return_value": True})
+    copy_parm = Mock()
+
+    _bake(copy_parm, count)
+
+    copy_parm.set.assert_not_called()
+
+
+class _FakeMultiparmNode:
+    """A node with multiparm counts; a nested count exists only while its parent count is 1+."""
+
+    def __init__(self, counts, nested):
+        self.counts = dict(counts)  # every count parm, by name
+        self.nested = nested  # {parent count name: nested count name}
+        self.set_calls = []
+
+    def _exists(self, name):
+        parent = next((p for p, child in self.nested.items() if child == name), None)
+        return name in self.counts and (parent is None or self.counts[parent] >= 1)
+
+    def _count_parm(self, name):
+        parm = Mock()
+        parm.name.return_value = name
+        parm.isMultiParmParent.return_value = True
+        parm.parmTemplate.return_value.type.return_value = "Folder"
+        parm.evalAsInt.side_effect = lambda: self.counts[name]
+
+        def _set(value):
+            self.set_calls.append((name, value))
+            self.counts[name] = value
+
+        parm.set.side_effect = _set
+        return parm
+
+    def parms(self):
+        return [self._count_parm(name) for name in self.counts if self._exists(name)]
+
+    def parm(self, name):
+        return self._count_parm(name) if self._exists(name) else None
+
+
+def test_multiparm_counts_are_baked_before_their_instances_nested_ones_included():
+    # Karma's inner ROP: optioncount = ch("../optioncount") evaluates 0 on the copy.
+    nested = {"optioncount": "nested1"}
+    artist = _FakeMultiparmNode({"optioncount": 1, "nested1": 2}, nested)
+    copy = _FakeMultiparmNode({"optioncount": 0, "nested1": 0}, nested)
+    patches = _patched_parm_types()
+
+    with patches[0], patches[1], patches[2], patches[3]:
+        submitter._ods_bake_multiparm_counts(copy, artist)
+
+    assert copy.set_calls == [("optioncount", 1), ("nested1", 2)]
+    assert artist.set_calls == []
 
 
 def _rop_for_copy(category):
     rop = Mock()
     rop.type.return_value.category.return_value = category
+    rop.path.return_value = "/out/usdrender1"
     rop.inputs.return_value = []
     rop.parm.side_effect = lambda name: Mock(name="src_" + name)
     return rop
+
+
+def _copy_patches(lop_category, out, copy, bake=None):
+    return (
+        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
+        patch.object(submitter.hou, "node", return_value=out),
+        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
+        patch.object(submitter, "_ods_bake_multiparm_counts", Mock()),
+        patch.object(submitter, "_ods_bake_parm", bake or Mock()),
+    )
 
 
 @pytest.mark.parametrize("lop", [True, False], ids=["lop-rop", "driver-rop"])
@@ -1644,121 +1787,143 @@ def test_export_rop_copy_copies_into_a_temporary_network_under_out(lop):
     copy.parms.return_value = [Mock(**{"name.return_value": "lopoutput"})]
     out = Mock()
     baked = []
+    patches = _copy_patches(lop_category, out, copy, lambda c, s: baked.append((c, s)))
 
-    with (
-        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
-        patch.object(submitter.hou, "node", return_value=out),
-        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True) as copy_to,
-        patch.object(submitter, "_ods_bake_parm", lambda c, s: baked.append((c, s))),
-    ):
+    with patches[0], patches[1], patches[2] as copy_to, patches[3] as counts, patches[4]:
         network, result = submitter._ods_export_rop_copy(rop)
 
     out.createNode.assert_called_once_with("lopnet" if lop else "subnet", "ods_husk_export")
     assert network is out.createNode.return_value
     copy_to.assert_called_once_with([rop], network)
+    counts.assert_called_once_with(copy, rop)
     assert result is copy
     assert [c.name() for c, _s in baked] == ["lopoutput"]
 
 
-def test_export_rop_copy_deletes_the_network_when_copying_fails():
+@pytest.mark.parametrize(
+    "error", [RuntimeError("no copy"), KeyboardInterrupt()], ids=["error", "interrupt"]
+)
+def test_export_rop_copy_deletes_the_network_when_copying_fails(error):
     rop = _rop_for_copy(object())
     out = Mock()
 
     with (
         patch.object(submitter.hou, "lopNodeTypeCategory", lambda: None, create=True),
         patch.object(submitter.hou, "node", return_value=out),
-        patch.object(
-            submitter.hou, "copyNodesTo", side_effect=RuntimeError("no copy"), create=True
-        ),
+        patch.object(submitter.hou, "copyNodesTo", side_effect=error, create=True),
     ):
-        with pytest.raises(RuntimeError, match="no copy"):
+        with pytest.raises(type(error)):
             submitter._ods_export_rop_copy(rop)
 
     out.createNode.return_value.destroy.assert_called_once_with()
-
-
-class _FrameParm(_FakeExportParm):
-    """A string parm that expands $F4 at the current frame, like Houdini's evaluation."""
-
-    frame = {"value": 7}
-
-    def eval(self):
-        value = super().eval()
-        return (
-            value.replace("$F4", "%04d" % self.frame["value"]) if isinstance(value, str) else value
-        )
-
-
-def test_bake_keeps_frame_variables_of_a_referenced_string_parm():
-    # outputimage = chs("../path") on an HDA parm holding $F4. The copy must keep $F4, not
-    # the artist's value at the current frame, or every frame writes the same file (#74).
-    hda_path = _FrameParm("/stage/wrap/path", "$HIP/render/beauty.$F4.exr")
-    src = _FrameParm("/stage/wrap/render1/outputimage", 'chs("../path")', referenced=hda_path)
-    missing = _FrameParm("/out/ods_husk_export/path", "")
-    copy_parm = _FrameParm(
-        "/out/ods_husk_export/render1/outputimage", 'chs("../path")', referenced=missing
-    )
-
-    _bake(copy_parm, src)
-
-    assert copy_parm.rawValue() == "$HIP/render/beauty.$F4.exr"
-    values = []
-    for frame in (1, 2, 3):
-        _FrameParm.frame["value"] = frame
-        values.append(copy_parm.eval())
-    assert values == [
-        "$HIP/render/beauty.0001.exr",
-        "$HIP/render/beauty.0002.exr",
-        "$HIP/render/beauty.0003.exr",
-    ]
-    _assert_untouched(src, hda_path)
-
-
-def test_bake_uses_the_value_when_the_string_depends_on_the_hda():
-    # A string whose variables resolve differently on the copy (e.g. $OS of the HDA) gets
-    # the artist's evaluated value instead.
-    class _OsParm(_FakeExportParm):
-        def __init__(self, path, raw, owner, referenced=None):
-            super().__init__(path, raw, referenced)
-            self._owner = owner
-
-        def eval(self):
-            value = super().eval()
-            if isinstance(value, str) and self._referenced is self:
-                return value.replace("$OS", self._owner)
-            return value
-
-    hda_path = _OsParm("/stage/wrap/path", "$HIP/render/$OS.exr", "wrap")
-    src = _OsParm("/stage/wrap/render1/outputimage", "", "render1", referenced=hda_path)
-    missing = _OsParm("/out/ods_husk_export/path", "", "ods_husk_export")
-    copy_parm = _OsParm(
-        "/out/ods_husk_export/render1/outputimage", "", "render1", referenced=missing
-    )
-
-    _bake(copy_parm, src)
-
-    assert copy_parm.rawValue() == "$HIP/render/wrap.exr"
 
 
 def test_export_rop_copy_feeds_a_lop_rops_input_through_a_fetch():
     # A LOP ROP without a LOP Path renders its wired input; copyNodesTo drops the wire.
     lop_category = object()
     rop = _rop_for_copy(lop_category)
-    source = Mock(**{"path.return_value": "/stage/karma_settings"})
-    rop.inputs.return_value = [source]
+    rop.inputs.return_value = [Mock(**{"path.return_value": "/stage/karma_settings"})]
     copy = Mock(**{"parms.return_value": []})
     out = Mock()
     network = out.createNode.return_value
     fetch = network.createNode.return_value
+    patches = _copy_patches(lop_category, out, copy)
 
-    with (
-        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
-        patch.object(submitter.hou, "node", return_value=out),
-        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
-    ):
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
         submitter._ods_export_rop_copy(rop)
 
     network.createNode.assert_called_once_with("fetch", "input_stage")
     fetch.parm.assert_called_once_with("loppath")
     fetch.parm.return_value.set.assert_called_once_with("/stage/karma_settings")
     copy.setInput.assert_called_once_with(0, fetch)
+
+
+def test_export_rop_copy_says_when_a_driver_rops_inputs_are_not_rendered(capsys):
+    # rop.render() on the artist's ROP rendered its input ROPs; the copy has no inputs.
+    rop = _rop_for_copy(object())
+    rop.inputs.return_value = [Mock(**{"path.return_value": "/out/cache1"})]
+    copy = Mock(**{"parms.return_value": []})
+    out = Mock()
+    patches = _copy_patches(object(), out, copy)
+
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        submitter._ods_export_rop_copy(rop)
+
+    out.createNode.return_value.createNode.assert_not_called()
+    stdout = capsys.readouterr().out
+    assert "doesn't render its input ROPs (/out/cache1)" in stdout
+
+
+def test_export_never_writes_the_artists_rop_or_hda(tmp_path):
+    # The real copy, bake and export, with fake parms that model channel references. The
+    # artist's ROP references a locked wrapper HDA; the copy's parms still hold the copied
+    # references (absolute here, so they still resolve on the copy).
+    hda = {
+        name: _FakeExportParm("/stage/wrap/" + name, value)
+        for name, value in (("path_layer", "$HIP/render/beauty.usd"), ("debug", "off"))
+    }
+    names = (
+        "savetodirectory_directory",
+        "enableoutputprocessor_savetodirectory",
+        "husk_debug",
+        "allframesatonce",
+        "rendercommand",
+        "lopoutput",
+    )
+    refs = {"savetodirectory_directory": "path_layer", "husk_debug": "debug"}
+
+    def _parms(root):
+        return {
+            n: _FakeExportParm(f"{root}/{n}", "", referenced=hda[refs[n]] if n in refs else None)
+            for n in names
+        }
+
+    artist_parms = _parms("/stage/wrap/usdrender_rop1")
+    copy_parms = _parms("/out/ods_husk_export/usdrender_rop1")
+
+    def _node(parms, name):
+        node = Mock()
+        node.name.return_value = name
+        node.path.return_value = "/x/" + name
+        node.parm.side_effect = parms.get
+        node.parms.return_value = list(parms.values())
+        node.inputs.return_value = []
+        return node
+
+    artist = _node(artist_parms, "usdrender_rop1")
+    copy = _node(copy_parms, "usdrender_rop1")
+    op_failed = type("OperationFailed", (Exception,), {})
+
+    def _fake_render(**_kwargs):
+        export_dir = Path(copy_parms["savetodirectory_directory"].eval())
+        (export_dir / "__render__.usd").write_text("#usda 1.0\n", encoding="utf-8")
+        raise op_failed("blanked rendercommand")
+
+    copy.render.side_effect = _fake_render
+    out = Mock()
+    nodes = {"/stage/wrap/usdrender_rop1": artist, "/out": out}
+    patches = _patched_parm_types()
+
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patches[3],
+        patch.object(submitter.hou, "node", side_effect=nodes.get),
+        patch.object(
+            submitter.hou,
+            "getenv",
+            side_effect=lambda k: str(tmp_path) if k == "HIP" else "",
+            create=True,
+        ),
+        patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "lopNodeTypeCategory", lambda: object(), create=True),
+        patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
+    ):
+        usd_path = _ods_export_render_usd("/stage/wrap/usdrender_rop1", frame_range=(1, 3, 1))
+
+    assert Path(usd_path).is_file()
+    _assert_untouched(*artist_parms.values(), *hda.values())
+    assert hda["path_layer"].rawValue() == "$HIP/render/beauty.usd"
+    out.createNode.return_value.destroy.assert_called_once_with()
+    submitter.hou.undos.disabler.assert_called_once_with()
