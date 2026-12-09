@@ -2251,9 +2251,9 @@ def _run_pre_submission_checks(
     guarantees they are enforced consistently by both paths (and on every submission from the
     long-lived panel), rather than only by the ROP button.
 
-    The checks prompt the user to resolve locked input ROPs (for example Karma), refresh the parsed
-    file references when the hip file is missing from them, and save unsaved scene changes before
-    the job bundle is built and uploaded. Each prompt is skipped when the corresponding
+    The checks prompt the user to unlock HDAs around render ROPs that aren't in the HDA's
+    Editable Nodes, refresh the parsed file references when the hip file is missing from them,
+    and save unsaved scene changes before the job bundle is built and uploaded. Each prompt is skipped when the corresponding
     ``auto_unlock_rops`` / ``auto_parse_hip`` / ``auto_save_hip`` toggle is enabled.
 
     The ``auto_*`` keyword arguments carry the user's *current* choices from the dialog's Scene
@@ -2288,7 +2288,8 @@ def _run_pre_submission_checks(
             "The AWS Deadline Cloud render node (ROP) must have an input ROP specified to submit a job"
         )
 
-    # check for locked rops, Karma for example
+    # Check for ROPs inside locked HDAs. The submission changes parms on the ROP (the frame
+    # range on the farm), which the lock blocks unless the ROP is in the HDA's Editable Nodes.
     locked_rops = []
     for n in all_inputs:
 
@@ -2296,21 +2297,27 @@ def _run_pre_submission_checks(
         n = _follow_fetch_nodes(n)
 
         node_path = n.path()
-        if _is_node_locked(node_path):
+        if _is_node_locked(node_path) and not n.isEditableInsideLockedHDA():
             locked_rops.append(node_path)
 
     if locked_rops:
         auto_unlock = _toggle(auto_unlock_rops, "auto_unlock_rops")
         if not auto_unlock:
             buttons = (
-                "Unlock and save",
-                "Always unlock and save",
-                "Ignore",
+                "Unlock HDA and save scene",
+                "Always unlock and save scene",
+                "Submit without unlocking",
                 "Cancel",
             )
             unlock_choice = hou.ui.displayMessage(
-                "Locked ROPs found in network",
-                title="Warning",
+                "These render ROPs are inside locked HDAs, and the submission needs to change "
+                "some of their parameters. Without unlocking, the job can fail on the farm or "
+                "lose its output.\n\n"
+                "Unlocking saves the scene (.hip) with the HDA unlocked. It then stops "
+                "following updates to the HDA definition until you run Match Current "
+                "Definition. To avoid this, add the ROP to the HDA's Editable Nodes.",
+                severity=hou.severityType.Warning,
+                title="Deadline Cloud Job Submission",
                 buttons=buttons,
                 details="\n".join(locked_rops),
             )
