@@ -1339,7 +1339,48 @@ def _patched_parm_types():
     )
 
 
-def _export_with_copy(tmp_path, copy, op_failed, frame_range=None, lopoutput_eval=""):
+class _FakeTake:
+    def __init__(self, name, parent=None, parm_tuples=()):
+        self._name = name
+        self._parent = parent
+        self._parm_tuples = [
+            types.SimpleNamespace(
+                name=lambda n=n: n, node=lambda p=p: types.SimpleNamespace(path=lambda: p)
+            )
+            for p, n in parm_tuples
+        ]
+
+    def name(self):
+        return self._name
+
+    def parent(self):
+        return self._parent
+
+    def parmTuples(self):
+        return self._parm_tuples
+
+
+class _FakeTakes:
+    """``hou.takes`` with a Main take and a Work take below it; records take switches."""
+
+    def __init__(self, current="Main"):
+        self.main = _FakeTake("Main")
+        self.work = _FakeTake("Work", self.main)
+        self.current = self.work if current == "Work" else self.main
+        self.switches = []
+
+    def rootTake(self):
+        return self.main
+
+    def currentTake(self):
+        return self.current
+
+    def setCurrentTake(self, take):
+        self.switches.append(take.name())
+        self.current = take
+
+
+def _export_with_copy(tmp_path, copy, op_failed, frame_range=None, lopoutput_eval="", takes=None):
     """Run ``_ods_export_render_usd`` with ``copy`` as the temporary export ROP.
 
     Returns ``(usd_path, artist_rop, network)``. The artist's ROP is a Mock whose parms must
@@ -1349,6 +1390,8 @@ def _export_with_copy(tmp_path, copy, op_failed, frame_range=None, lopoutput_eva
     artist.name.return_value = copy.name()
     artist.parm.return_value.eval.return_value = lopoutput_eval
     network = Mock()
+    takes = takes or _FakeTakes()
+    artist_take = takes.current
     with (
         patch.object(submitter.hou, "node", return_value=artist),
         patch.object(
@@ -1358,11 +1401,48 @@ def _export_with_copy(tmp_path, copy, op_failed, frame_range=None, lopoutput_eva
             create=True,
         ),
         patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "takes", takes, create=True),
         patch.object(submitter, "_ods_export_rop_copy", return_value=(network, copy)) as make_copy,
     ):
-        usd_path = _ods_export_render_usd("/stage/usdrender_rop1", frame_range=frame_range)
-    make_copy.assert_called_once_with(artist)
+        try:
+            usd_path = _ods_export_render_usd("/stage/usdrender_rop1", frame_range=frame_range)
+        finally:
+            assert takes.current is artist_take
+    make_copy.assert_called_once_with(artist, artist_take)
     return usd_path, artist, network
+
+
+@pytest.mark.parametrize(
+    "artist_take, switches",
+    [("Main", []), ("Work", ["Main", "Work", "Main", "Work"])],
+    ids=["artist-in-main", "artist-in-another-take"],
+)
+def test_export_render_usd_sets_up_the_copy_in_main_and_renders_in_the_artists_take(
+    tmp_path, artist_take, switches
+):
+    # Parm changes made while another take is current go into that take, and a render with
+    # another take wouldn't see them: the copy would run its own husk command.
+    copy, parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    takes = _FakeTakes(current=artist_take)
+    seen = []
+    write = _write_export(parms, op_failed)
+    set_rendercommand = parms["rendercommand"].set.side_effect
+
+    def _set(value):
+        seen.append(("set rendercommand", takes.current.name()))
+        set_rendercommand(value)
+
+    def _render(**kwargs):
+        seen.append(("render", takes.current.name()))
+        write(**kwargs)
+
+    parms["rendercommand"].set.side_effect = _set
+    copy.render.side_effect = _render
+
+    _export_with_copy(tmp_path, copy, op_failed, takes=takes)
+
+    assert seen == [("set rendercommand", "Main"), ("render", artist_take)]
+    assert takes.switches == switches
 
 
 def _write_export(parms, op_failed):
@@ -1402,6 +1482,7 @@ def test_export_render_usd_deletes_the_copy_when_the_export_fails(tmp_path):
     artist = Mock()
     artist.name.return_value = "usdrender_rop1"
     network = Mock()
+    takes = _FakeTakes(current="Work")
 
     with (
         patch.object(submitter.hou, "node", return_value=artist),
@@ -1412,12 +1493,14 @@ def test_export_render_usd_deletes_the_copy_when_the_export_fails(tmp_path):
             create=True,
         ),
         patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
+        patch.object(submitter.hou, "takes", takes, create=True),
         patch.object(submitter, "_ods_export_rop_copy", return_value=(network, copy)),
     ):
         with pytest.raises(RuntimeError, match="cook failed"):
             _ods_export_render_usd("/stage/usdrender_rop1")
 
     network.destroy.assert_called_once_with()
+    assert takes.current is takes.work
 
 
 @pytest.mark.parametrize("with_instance_message", [True, False], ids=["hou-error", "plain"])
@@ -1529,6 +1612,7 @@ def test_export_render_usd_falls_back_to_ayon_driver_path(tmp_path):
     with (
         patch.object(submitter.hou, "node", return_value=artist),
         patch.object(submitter.hou, "getenv", side_effect=lambda k: env.get(k, ""), create=True),
+        patch.object(submitter.hou, "takes", _FakeTakes(), create=True),
         patch.object(submitter, "_ods_export_rop_copy", return_value=(Mock(), copy)),
     ):
         usd_path = _ods_export_render_usd("/out/renderLightingMain")
@@ -1820,6 +1904,9 @@ def test_multiparm_counts_are_baked_before_their_instances_nested_ones_included(
     assert artist.set_calls == []
 
 
+_ARTIST_TAKE = object()  # the artist's current take, passed through to the take lookup
+
+
 def _rop_for_copy(category):
     rop = Mock()
     rop.type.return_value.category.return_value = category
@@ -1860,7 +1947,7 @@ def test_export_rop_copy_copies_into_a_temporary_network_under_out(lop):
         patches[4],
         patches[5],
     ):
-        network, result = submitter._ods_export_rop_copy(rop)
+        network, result = submitter._ods_export_rop_copy(rop, _ARTIST_TAKE)
 
     out.createNode.assert_called_once_with("lopnet" if lop else "subnet", "ods_husk_export")
     assert network is out.createNode.return_value
@@ -1883,7 +1970,7 @@ def test_export_rop_copy_deletes_the_network_when_copying_fails(error):
         patch.object(submitter.hou, "copyNodesTo", side_effect=error, create=True),
     ):
         with pytest.raises(type(error)):
-            submitter._ods_export_rop_copy(rop)
+            submitter._ods_export_rop_copy(rop, _ARTIST_TAKE)
 
     out.createNode.return_value.destroy.assert_called_once_with()
 
@@ -1900,7 +1987,7 @@ def test_export_rop_copy_feeds_a_lop_rops_input_through_a_fetch():
     patches = _copy_patches(lop_category, out, copy)
 
     with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
-        submitter._ods_export_rop_copy(rop)
+        submitter._ods_export_rop_copy(rop, _ARTIST_TAKE)
 
     network.createNode.assert_called_once_with("fetch", "input_stage")
     fetch.parm.assert_called_once_with("loppath")
@@ -1917,7 +2004,7 @@ def test_export_rop_copy_says_when_a_driver_rops_inputs_are_not_rendered(capsys)
     patches = _copy_patches(object(), out, copy)
 
     with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
-        submitter._ods_export_rop_copy(rop)
+        submitter._ods_export_rop_copy(rop, _ARTIST_TAKE)
 
     out.createNode.return_value.createNode.assert_not_called()
     stdout = capsys.readouterr().out
@@ -1942,34 +2029,13 @@ def test_export_rop_copy_reads_the_render_takes_parms_during_the_render():
     )
 
     with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5] as takes:
-        submitter._ods_export_rop_copy(rop)
+        submitter._ods_export_rop_copy(rop, _ARTIST_TAKE)
 
-    takes.assert_called_once_with(rop)
+    takes.assert_called_once_with(rop, _ARTIST_TAKE)
     assert baked == [("loppath", True), ("f1", False)]
 
 
-class _FakeTake:
-    def __init__(self, name, parent=None, parm_tuples=()):
-        self._name = name
-        self._parent = parent
-        self._parm_tuples = [
-            types.SimpleNamespace(
-                name=lambda n=n: n, node=lambda p=p: types.SimpleNamespace(path=lambda: p)
-            )
-            for p, n in parm_tuples
-        ]
-
-    def name(self):
-        return self._name
-
-    def parent(self):
-        return self._parent
-
-    def parmTuples(self):
-        return self._parm_tuples
-
-
-def _take_overrides(take_value, current):
+def _take_overrides(take_value, artist_take):
     main = _FakeTake("Main")
     render = _FakeTake("Render", main, [("/out/rop", "loppath"), ("/stage/other", "loppath")])
     child = _FakeTake("RenderChild", render, [("/out/rop", "camera")])
@@ -1979,36 +2045,38 @@ def _take_overrides(take_value, current):
     rop.path.return_value = "/out/rop"
     take_parm = None if take_value is None else Mock(**{"evalAsString.return_value": take_value})
     rop.parm.side_effect = lambda name: take_parm if name == "take" else None
-    fake_takes = types.SimpleNamespace(currentTake=lambda: takes[current], findTake=takes.get)
+    fake_takes = types.SimpleNamespace(findTake=takes.get)
     with patch.object(submitter.hou, "takes", fake_takes, create=True):
-        return submitter._ods_take_overridden_parms(rop)
+        return submitter._ods_take_overridden_parms(rop, takes[artist_take])
 
 
 @pytest.mark.parametrize(
-    "take_value, current, expected",
+    "take_value, artist_take, expected",
     [
         ("Render", "Main", {"loppath"}),
         ("RenderChild", "Main", {"loppath", "camera"}),
-        ("Main", "Work", {"f"}),
-        ("Render", "Work", {"loppath", "f"}),
-        ("_current_", "Render", set()),
-        ("Render", "Render", set()),
+        ("Render", "Work", {"loppath"}),
+        ("Main", "Work", set()),
+        ("_current_", "Work", {"f"}),
+        ("_current_", "Main", set()),
         ("Missing", "Main", set()),
-        (None, "Work", set()),
+        (None, "Work", {"f"}),
     ],
     ids=[
         "render-take",
         "inherits-the-parent-take",
-        "artist-in-a-take-rop-renders-main",
-        "both-takes",
-        "current-take",
-        "same-take",
+        "render-take-while-the-artist-is-in-another",
+        "renders-main",
+        "renders-the-artists-take",
+        "renders-the-artists-main-take",
         "missing-take",
-        "no-take-parm",
+        "no-take-parm-renders-the-current-take",
     ],
 )
-def test_take_overridden_parms_lists_the_rops_parms_either_take_sets(take_value, current, expected):
-    assert _take_overrides(take_value, current) == expected
+def test_take_overridden_parms_lists_the_rops_parms_its_render_take_sets(
+    take_value, artist_take, expected
+):
+    assert _take_overrides(take_value, artist_take) == expected
 
 
 def test_export_never_writes_the_artists_rop_or_hda(tmp_path):
@@ -2076,6 +2144,7 @@ def test_export_never_writes_the_artists_rop_or_hda(tmp_path):
         patch.object(submitter.hou, "OperationFailed", op_failed, create=True),
         patch.object(submitter.hou, "lopNodeTypeCategory", lambda: object(), create=True),
         patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
+        patch.object(submitter.hou, "takes", _FakeTakes(), create=True),
     ):
         usd_path = _ods_export_render_usd("/stage/wrap/usdrender_rop1", frame_range=(1, 3, 1))
 

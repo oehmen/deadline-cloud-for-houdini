@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+import contextlib
 import copy
 import logging
 import math
@@ -1107,42 +1108,50 @@ def _ods_bake_multiparm_counts(copy: hou.Node, rop: hou.Node) -> None:
                 print(f"ODS: husk export copy keeps its own count for {parm.name()}: {exc}")
 
 
-def _ods_take_overridden_parms(rop: hou.Node) -> set[str]:
-    """Names of the ROP's parm tuples that can have another value during the render.
+@contextlib.contextmanager
+def _ods_current_take(take: hou.Take):
+    """Make ``take`` the current take for the block, then restore the previous one."""
+    previous = hou.takes.currentTake()
+    if take != previous:
+        hou.takes.setCurrentTake(take)
+    try:
+        yield
+    finally:
+        if hou.takes.currentTake() != previous:
+            hou.takes.setCurrentTake(previous)
 
-    A ROP set to Render with Take renders with that take's parm values, and the bake reads
-    the artist's parms under the current take. When the two takes differ, this returns the
-    ROP's parm tuples included in either take or in a take above them (a take inherits the
-    values its parent take sets). Empty when the ROP renders with the current take.
+
+def _ods_take_overridden_parms(rop: hou.Node, artist_take: hou.Take) -> set[str]:
+    """Names of the ROP's parm tuples that the take it renders with sets.
+
+    The export copy is set up in the Main take and renders from ``artist_take``, the
+    artist's current take. A ROP renders with its Render with Take take, or with the current
+    take. This returns the ROP's parm tuples included in that take or in a take above it,
+    since a take inherits the values its parent take sets. Empty for the Main take.
     """
     take_parm = rop.parm("take")
-    if take_parm is None:
-        return set()
-    current = hou.takes.currentTake()
-    name = take_parm.evalAsString()
-    render = current if name in ("", "_current_") else hou.takes.findTake(name)
-    if render is None or render.name() == current.name():
-        return set()
+    name = take_parm.evalAsString() if take_parm is not None else ""
+    take = artist_take if name in ("", "_current_") else hou.takes.findTake(name)
     rop_path = rop.path()
     names: set[str] = set()
-    for take in (current, render):
-        # The root take (Main) holds every parm's own value; only the takes below it override.
-        while take is not None and take.parent() is not None:
-            names.update(
-                parm_tuple.name()
-                for parm_tuple in take.parmTuples()
-                if parm_tuple.node().path() == rop_path
-            )
-            take = take.parent()
+    # Main holds every parm's own value; only the takes below it override values.
+    while take is not None and take.parent() is not None:
+        names.update(
+            parm_tuple.name()
+            for parm_tuple in take.parmTuples()
+            if parm_tuple.node().path() == rop_path
+        )
+        take = take.parent()
     return names
 
 
-def _ods_export_rop_copy(rop: hou.Node) -> tuple[hou.Node, hou.Node]:
+def _ods_export_rop_copy(rop: hou.Node, artist_take: hou.Take) -> tuple[hou.Node, hou.Node]:
     """Copy ``rop`` into a temporary network under /out for the husk export.
 
     Returns ``(network, copy)``; destroy the network when done. The copy keeps the ROP's
     type, spare parms and output processors, and evaluates like the artist's ROP (see
-    ``_ods_bake_parm``), including an absolute ``loppath`` and the values of its render take. A LOP ROP's input is fed in
+    ``_ods_bake_parm``), including an absolute ``loppath`` and the values of the take it
+    renders with (``artist_take`` is the artist's current take). A LOP ROP's input is fed in
     through a Fetch LOP, for ROPs that render their input. The export then changes only the
     copy, never the artist's ROP or the HDA around it.
     """
@@ -1164,7 +1173,7 @@ def _ods_export_rop_copy(rop: hou.Node) -> tuple[hou.Node, hou.Node]:
                 f"({', '.join(node.path() for node in inputs)}). Render them before "
                 "submitting if the job needs their output."
             )
-        take_parms = _ods_take_overridden_parms(rop)
+        take_parms = _ods_take_overridden_parms(rop, artist_take)
         _ods_bake_multiparm_counts(copy, rop)
         for parm in copy.parms():
             src_parm = rop.parm(parm.name())
@@ -1252,9 +1261,13 @@ def _ods_export_render_usd(
     os.makedirs(export_dir, exist_ok=True)
 
     render_error = None
-    # The temporary network stays out of the artist's undo history.
-    with hou.undos.disabler():
-        network, copy = _ods_export_rop_copy(rop)
+    artist_take = hou.takes.currentTake()
+    # The temporary network stays out of the artist's undo history. Parm changes made while
+    # a take other than Main is current go into that take, and a render with another take
+    # doesn't see them (the copy then runs its own husk command). So the copy is set up in
+    # Main, where its values hold in every take, and renders from the artist's take.
+    with hou.undos.disabler(), _ods_current_take(hou.takes.rootTake()):
+        network, copy = _ods_export_rop_copy(rop, artist_take)
         try:
 
             def _set(name, value):
@@ -1296,17 +1309,18 @@ def _ods_export_render_usd(
             # which we swallow. This avoids the bug where rop.render() with husk_debug=1 ran
             # a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
             _set("rendercommand", "")
-            try:
-                if frame_range is not None:
-                    copy.render(frame_range=frame_range, verbose=False)
-                else:
-                    copy.render(verbose=False)
-            except hou.OperationFailed as exc:
-                # Expected when rendercommand was blanked: the USD export already ran; only
-                # the (empty) husk launch failed. Verified below by checking the file exists.
-                # A failed cook or pre-render script raises the same error type, so keep the
-                # text for the error below.
-                render_error = exc
+            with _ods_current_take(artist_take):
+                try:
+                    if frame_range is not None:
+                        copy.render(frame_range=frame_range, verbose=False)
+                    else:
+                        copy.render(verbose=False)
+                except hou.OperationFailed as exc:
+                    # Expected when rendercommand was blanked: the USD export already ran;
+                    # only the (empty) husk launch failed. Verified below by checking the
+                    # file exists. A failed cook or pre-render script raises the same error
+                    # type, so keep the text for the error below.
+                    render_error = exc
         finally:
             network.destroy()
 

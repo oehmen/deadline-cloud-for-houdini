@@ -25,6 +25,7 @@ setattr(this_module, "Parm", Mock(name=module_name + ".Parm"))
 setattr(this_module, "RopNode", type("RopNode", (), {}))
 setattr(this_module, "ParmTemplate", Mock(name=module_name + ".ParmTemplate"))
 setattr(this_module, "StringParmTemplate", Mock(name=module_name + ".StringParmTemplate"))
+setattr(this_module, "Take", Mock(name=module_name + ".Take"))
 setattr(this_module, "ToggleParmTemplate", Mock(name=module_name + ".ToggleParmTemplate"))
 setattr(
     this_module, "applicationVersionString", Mock(name=module_name + ".applicationVersionString")
