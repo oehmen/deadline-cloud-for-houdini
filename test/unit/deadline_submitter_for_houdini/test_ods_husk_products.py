@@ -239,6 +239,9 @@ class _FakeExportParm:
     def name(self):
         return self._path.rsplit("/", 1)[-1]
 
+    def tuple(self):
+        return types.SimpleNamespace(name=self.name)
+
     def keyframes(self):
         return self._keyframes
 
@@ -1417,6 +1420,32 @@ def test_export_render_usd_deletes_the_copy_when_the_export_fails(tmp_path):
     network.destroy.assert_called_once_with()
 
 
+@pytest.mark.parametrize("with_instance_message", [True, False], ids=["hou-error", "plain"])
+def test_export_render_usd_reports_houdinis_error_when_the_export_is_missing(
+    tmp_path, with_instance_message
+):
+    # A failed pre-render script or cook raises the same error type as the blanked render
+    # command, so its text has to reach the "not found" error.
+    copy, _parms, op_failed = _make_rop_for_export("usdrender_rop1")
+    text = "Error:       Python error: Traceback ...\nhou.OperationFailed: Invalid parm name\n"
+
+    class _CookFailed(op_failed):
+        def instanceMessage(self):
+            return text
+
+    copy.render.side_effect = _CookFailed() if with_instance_message else op_failed(text)
+
+    with pytest.raises(RuntimeError) as raised:
+        _export_with_copy(tmp_path, copy, op_failed)
+
+    message = str(raised.value)
+    assert message.startswith("husk render path: exported USD not found for /stage/usdrender_rop1")
+    assert message.endswith(
+        "Houdini reported while exporting:\n"
+        "Error:       Python error: Traceback ...\nhou.OperationFailed: Invalid parm name"
+    )
+
+
 def test_export_render_usd_renders_all_frames_in_one_process(tmp_path):
     copy, parms, op_failed = _make_rop_for_export("usdrender_rop1", allframesatonce=("off", 0))
     seen_during_render = []
@@ -1527,10 +1556,10 @@ def test_export_set_drops_a_reference_on_the_copy_instead_of_writing_through(tmp
     assert savedir.getReferencedParm() is savedir
 
 
-def _bake(copy_parm, src_parm):
+def _bake(copy_parm, src_parm, read_at_render=False):
     patches = _patched_parm_types()
     with patches[0], patches[1], patches[2], patches[3]:
-        submitter._ods_bake_parm(copy_parm, src_parm)
+        submitter._ods_bake_parm(copy_parm, src_parm, read_at_render=read_at_render)
 
 
 def _reader(src):
@@ -1686,6 +1715,37 @@ def test_bake_makes_node_paths_absolute(copy_parm):
     src.set.assert_not_called()
 
 
+@pytest.mark.parametrize("now", [["/stage/settings"], []], ids=["matches-now", "empty-now"])
+def test_bake_reads_a_take_overridden_node_path_during_the_render(now):
+    # The render take points loppath elsewhere. The copy's parm is in no take, so a path
+    # baked now would keep the current take's value (and an empty one would be skipped).
+    src = _node_path_parm(now)
+    src.path.return_value = "/out/rop/loppath"
+    copy_parm = _node_path_parm(["/stage/settings"])
+
+    _bake(copy_parm, src, read_at_render=True)
+
+    copy_parm.set.assert_not_called()
+    copy_parm.setExpression.assert_called_once()
+    expression, language = copy_parm.setExpression.call_args[0]
+    assert language == "python"
+    target = Mock(**{"path.return_value": "/stage/b"})
+    during_render = Mock(**{"evalAsNodes.return_value": [target]})
+    fake_hou = types.SimpleNamespace(parm={"/out/rop/loppath": during_render}.__getitem__)
+    assert eval(expression, {"hou": fake_hou}) == "/stage/b"
+    src.set.assert_not_called()
+
+
+def test_bake_reads_a_take_overridden_value_even_when_it_matches_now():
+    src = _FakeExportParm("/out/rop/camera", "/cameras/main")
+    copy_parm = _FakeExportParm("/out/ods_husk_export/rop/camera", "/cameras/main")
+
+    _bake(copy_parm, src, read_at_render=True)
+
+    assert copy_parm.set_expression_calls == [_reader(src)]
+    _assert_untouched(src)
+
+
 def test_bake_leaves_the_copy_alone_when_the_artists_node_path_fails():
     src = _node_path_parm(raises=TypeError("not a node path"))
     copy_parm = _node_path_parm()
@@ -1769,13 +1829,14 @@ def _rop_for_copy(category):
     return rop
 
 
-def _copy_patches(lop_category, out, copy, bake=None):
+def _copy_patches(lop_category, out, copy, bake=None, take_parms=frozenset()):
     return (
         patch.object(submitter.hou, "lopNodeTypeCategory", lambda: lop_category, create=True),
         patch.object(submitter.hou, "node", return_value=out),
         patch.object(submitter.hou, "copyNodesTo", return_value=(copy,), create=True),
         patch.object(submitter, "_ods_bake_multiparm_counts", Mock()),
         patch.object(submitter, "_ods_bake_parm", bake or Mock()),
+        patch.object(submitter, "_ods_take_overridden_parms", return_value=set(take_parms)),
     )
 
 
@@ -1787,9 +1848,18 @@ def test_export_rop_copy_copies_into_a_temporary_network_under_out(lop):
     copy.parms.return_value = [Mock(**{"name.return_value": "lopoutput"})]
     out = Mock()
     baked = []
-    patches = _copy_patches(lop_category, out, copy, lambda c, s: baked.append((c, s)))
+    patches = _copy_patches(
+        lop_category, out, copy, lambda c, s, read_at_render: baked.append((c, s))
+    )
 
-    with patches[0], patches[1], patches[2] as copy_to, patches[3] as counts, patches[4]:
+    with (
+        patches[0],
+        patches[1],
+        patches[2] as copy_to,
+        patches[3] as counts,
+        patches[4],
+        patches[5],
+    ):
         network, result = submitter._ods_export_rop_copy(rop)
 
     out.createNode.assert_called_once_with("lopnet" if lop else "subnet", "ods_husk_export")
@@ -1829,7 +1899,7 @@ def test_export_rop_copy_feeds_a_lop_rops_input_through_a_fetch():
     fetch = network.createNode.return_value
     patches = _copy_patches(lop_category, out, copy)
 
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         submitter._ods_export_rop_copy(rop)
 
     network.createNode.assert_called_once_with("fetch", "input_stage")
@@ -1846,12 +1916,99 @@ def test_export_rop_copy_says_when_a_driver_rops_inputs_are_not_rendered(capsys)
     out = Mock()
     patches = _copy_patches(object(), out, copy)
 
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         submitter._ods_export_rop_copy(rop)
 
     out.createNode.return_value.createNode.assert_not_called()
     stdout = capsys.readouterr().out
     assert "doesn't render its input ROPs (/out/cache1)" in stdout
+
+
+def test_export_rop_copy_reads_the_render_takes_parms_during_the_render():
+    rop = _rop_for_copy(object())
+    src = {"loppath": Mock(), "f1": Mock()}
+    src["loppath"].tuple.return_value.name.return_value = "loppath"
+    src["f1"].tuple.return_value.name.return_value = "f"
+    rop.parm.side_effect = src.get
+    copy = Mock()
+    copy.parms.return_value = [Mock(**{"name.return_value": n}) for n in ("loppath", "f1")]
+    baked = []
+    patches = _copy_patches(
+        object(),
+        Mock(),
+        copy,
+        lambda c, s, read_at_render: baked.append((c.name(), read_at_render)),
+        take_parms={"loppath"},
+    )
+
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5] as takes:
+        submitter._ods_export_rop_copy(rop)
+
+    takes.assert_called_once_with(rop)
+    assert baked == [("loppath", True), ("f1", False)]
+
+
+class _FakeTake:
+    def __init__(self, name, parent=None, parm_tuples=()):
+        self._name = name
+        self._parent = parent
+        self._parm_tuples = [
+            types.SimpleNamespace(
+                name=lambda n=n: n, node=lambda p=p: types.SimpleNamespace(path=lambda: p)
+            )
+            for p, n in parm_tuples
+        ]
+
+    def name(self):
+        return self._name
+
+    def parent(self):
+        return self._parent
+
+    def parmTuples(self):
+        return self._parm_tuples
+
+
+def _take_overrides(take_value, current):
+    main = _FakeTake("Main")
+    render = _FakeTake("Render", main, [("/out/rop", "loppath"), ("/stage/other", "loppath")])
+    child = _FakeTake("RenderChild", render, [("/out/rop", "camera")])
+    work = _FakeTake("Work", main, [("/out/rop", "f")])
+    takes = {t.name(): t for t in (main, render, child, work)}
+    rop = Mock()
+    rop.path.return_value = "/out/rop"
+    take_parm = None if take_value is None else Mock(**{"evalAsString.return_value": take_value})
+    rop.parm.side_effect = lambda name: take_parm if name == "take" else None
+    fake_takes = types.SimpleNamespace(currentTake=lambda: takes[current], findTake=takes.get)
+    with patch.object(submitter.hou, "takes", fake_takes, create=True):
+        return submitter._ods_take_overridden_parms(rop)
+
+
+@pytest.mark.parametrize(
+    "take_value, current, expected",
+    [
+        ("Render", "Main", {"loppath"}),
+        ("RenderChild", "Main", {"loppath", "camera"}),
+        ("Main", "Work", {"f"}),
+        ("Render", "Work", {"loppath", "f"}),
+        ("_current_", "Render", set()),
+        ("Render", "Render", set()),
+        ("Missing", "Main", set()),
+        (None, "Work", set()),
+    ],
+    ids=[
+        "render-take",
+        "inherits-the-parent-take",
+        "artist-in-a-take-rop-renders-main",
+        "both-takes",
+        "current-take",
+        "same-take",
+        "missing-take",
+        "no-take-parm",
+    ],
+)
+def test_take_overridden_parms_lists_the_rops_parms_either_take_sets(take_value, current, expected):
+    assert _take_overrides(take_value, current) == expected
 
 
 def test_export_never_writes_the_artists_rop_or_hda(tmp_path):
