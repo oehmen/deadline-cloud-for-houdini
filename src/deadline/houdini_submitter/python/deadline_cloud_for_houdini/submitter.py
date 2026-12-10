@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+import contextlib
 import copy
 import logging
 import math
@@ -991,6 +992,298 @@ def _apply_adaptor_wheels_override(job_template: dict[str, Any], enabled: bool) 
 # back-compat (e.g. headless bundles built before the parm existed).
 
 
+def _ods_parm_reader_expression(src_parm: hou.Parm) -> str:
+    """Python expression that reads ``src_parm`` at the frame being evaluated.
+
+    The expression only reads the artist's parm. ``set()`` doesn't follow it (it isn't a
+    channel reference), and the result isn't expanded again, so literal ``$`` or backticks
+    in the value stay as they are.
+    """
+    return f"hou.parm({src_parm.path()!r}).evalAtFrame(hou.frame())"
+
+
+def _ods_node_path_reader_expression(src_parm: hou.Parm) -> str:
+    """Python expression that gives the absolute path(s) ``src_parm`` points at when evaluated."""
+    return f'" ".join(n.path() for n in hou.parm({src_parm.path()!r}).evalAsNodes())'
+
+
+def _ods_parm_is_dynamic(parm: hou.Parm) -> bool:
+    """True when the parm holds an expression, a channel reference or keyframes, or a
+    string with a backtick expression: its value can depend on where the node is, the frame
+    or the take. Constants (including ``$HIP`` or ``$F4`` in a plain string) are False."""
+    try:
+        if parm.keyframes():
+            return True
+        raw = parm.rawValue()
+    except (hou.Error, TypeError):
+        return True  # can't tell: read the artist's parm
+    return isinstance(raw, str) and "`" in raw
+
+
+def _ods_bake_parm(copy_parm: hou.Parm, src_parm: hou.Parm, read_at_render: bool = False) -> None:
+    """Make ``copy_parm`` evaluate like ``src_parm`` on the artist's ROP.
+
+    Decided by how the parm is set, not by comparing values: a value that matches now can
+    still differ in the take the ROP renders with, or on another frame. When the artist's
+    parm or the copy's parm is dynamic (``_ods_parm_is_dynamic``), the copy gets an
+    expression that reads the artist's parm while the copy renders: node paths give the
+    absolute path(s) they point at, other parms their value at the frame being rendered.
+    References to the HDA around the ROP, ``$F4``, animation, the HDA's ``$OS`` and a
+    take's override of an HDA parm then evaluate as on the artist's ROP. A constant node
+    path that resolves elsewhere on the copy (a relative path) gets the absolute target.
+    Other constants are identical by construction; one that still evaluates differently
+    (e.g. a multiparm instance created by the count bake) gets the reading expression too.
+    ``src_parm`` is only read. Multiparm counts are handled by
+    ``_ods_bake_multiparm_counts``.
+
+    With ``read_at_render``, a constant gets the reading expression as well. Used for the
+    ROP's parms that its render take sets (``_ods_take_overridden_parms``): when the copy is
+    set up in another take, the take's value only applies during the render.
+    """
+    template = src_parm.parmTemplate()
+    if src_parm.isMultiParmParent() or template.type() in (
+        hou.parmTemplateType.Button,
+        hou.parmTemplateType.Data,
+        hou.parmTemplateType.Folder,
+        hou.parmTemplateType.FolderSet,
+        hou.parmTemplateType.Label,
+        hou.parmTemplateType.Separator,
+    ):
+        return
+    is_node_path = template.type() == hou.parmTemplateType.String and template.stringType() in (
+        hou.stringParmType.NodeReference,
+        hou.stringParmType.NodeReferenceList,
+    )
+    try:
+        if is_node_path:
+            targets = [n.path() for n in src_parm.evalAsNodes()]
+        else:
+            value = src_parm.eval()
+    except (hou.Error, TypeError):
+        return  # the artist's parm doesn't evaluate either: leave the copy's value
+    read = read_at_render or _ods_parm_is_dynamic(src_parm) or _ods_parm_is_dynamic(copy_parm)
+    if not read:
+        try:
+            if is_node_path:
+                if not targets or [n.path() for n in copy_parm.evalAsNodes()] == targets:
+                    return
+            elif copy_parm.eval() == value:
+                return
+        except (hou.Error, TypeError):
+            pass  # the copy's value doesn't evaluate: bake it
+    try:
+        if copy_parm.isLocked():
+            copy_parm.lock(False)
+        # Drop the copy's expression or reference first: set() would follow a reference
+        # and write into the artist's node.
+        copy_parm.deleteAllKeyframes()
+        if is_node_path and not read:
+            copy_parm.set(" ".join(targets))
+        elif is_node_path:
+            copy_parm.setExpression(
+                _ods_node_path_reader_expression(src_parm), hou.exprLanguage.Python
+            )
+        else:
+            copy_parm.setExpression(_ods_parm_reader_expression(src_parm), hou.exprLanguage.Python)
+    except (hou.Error, TypeError) as exc:
+        print(f"ODS: husk export copy keeps its own value for {copy_parm.name()}: {exc}")
+
+
+def _ods_bake_multiparm_counts(copy: hou.Node, rop: hou.Node) -> None:
+    """Give the copy's multiparm counts the artist's values, nested ones included.
+
+    A count can be a reference too (the stock Karma ROP's context options use
+    ``ch("../optioncount")``), and it decides which instance parms exist, so the counts
+    are set before the other parms are baked. Ramps keep their copied keys. Counts are
+    baked with their value in the take the copy is set up in: a take that changes a count
+    only for the render isn't supported.
+    """
+    done: set[str] = set()
+    while True:
+        pending = [
+            parm
+            for parm in copy.parms()
+            if parm.name() not in done
+            and parm.isMultiParmParent()
+            and parm.parmTemplate().type() != hou.parmTemplateType.Ramp
+        ]
+        if not pending:
+            return
+        for parm in pending:
+            done.add(parm.name())
+            src_parm = rop.parm(parm.name())
+            if src_parm is None:
+                continue
+            try:
+                count = src_parm.evalAsInt()
+                if parm.evalAsInt() == count:
+                    continue
+                parm.deleteAllKeyframes()
+                parm.set(count)
+            except (hou.Error, TypeError) as exc:
+                print(f"ODS: husk export copy keeps its own count for {parm.name()}: {exc}")
+
+
+@contextlib.contextmanager
+def _ods_current_take(take: hou.Take):
+    """Make ``take`` the current take for the block, then restore the previous one."""
+    previous = hou.takes.currentTake()
+    if take != previous:
+        hou.takes.setCurrentTake(take)
+    try:
+        yield
+    finally:
+        if hou.takes.currentTake() != previous:
+            hou.takes.setCurrentTake(previous)
+
+
+def _ods_render_take(rop: hou.Node, artist_take: hou.Take) -> Optional[hou.Take]:
+    """The take ``rop`` renders with: its Render with Take take, or the artist's current
+    take ``artist_take``. None when the named take doesn't exist."""
+    take_parm = rop.parm("take")
+    name = take_parm.evalAsString() if take_parm is not None else ""
+    if name in ("", "_current_"):
+        return artist_take
+    return hou.takes.findTake(name)
+
+
+def _ods_take_overridden_parms(rop: hou.Node, render_take: Optional[hou.Take]) -> set[str]:
+    """Names of the ROP's parm tuples that ``render_take``, the take it renders with, sets.
+
+    Returns the ROP's parm tuples included in that take or in a take above it, since a take
+    inherits the values its parent take sets. Empty for the Main take.
+    """
+    take = render_take
+    rop_path = rop.path()
+    names: set[str] = set()
+    # Main holds every parm's own value; only the takes below it override values.
+    while take is not None and take.parent() is not None:
+        names.update(
+            parm_tuple.name()
+            for parm_tuple in take.parmTuples()
+            if parm_tuple.node().path() == rop_path
+        )
+        take = take.parent()
+    return names
+
+
+def _ods_export_rop_copy(
+    rop: hou.Node, render_take: Optional[hou.Take]
+) -> tuple[hou.Node, hou.Node]:
+    """Copy ``rop`` into a temporary network under /out for the husk export.
+
+    Returns ``(network, copy)``; destroy the network when done. The copy keeps the ROP's
+    type, spare parms and output processors, and evaluates like the artist's ROP (see
+    ``_ods_bake_parm``), including an absolute ``loppath`` and the values of
+    ``render_take``, the take the ROP renders with. A LOP ROP's input is fed in through a
+    Fetch LOP, for ROPs that render their input. The export then changes only the copy,
+    never the artist's ROP or the HDA around it.
+
+    Raises:
+        NonValidInputError: A Driver ROP has input ROPs. ``rop.render()`` on the artist's
+            ROP used to render them at submit; the copy has no inputs, so a cache could go
+            to the farm stale without the artist noticing.
+    """
+    is_lop = rop.type().category() == hou.lopNodeTypeCategory()
+    inputs = [node for node in rop.inputs() if node is not None]
+    if inputs and not is_lop:
+        raise NonValidInputError(
+            f"Husk mode doesn't render the input ROPs of {rop.path()} "
+            f"({', '.join(node.path() for node in inputs)}). Render them first and then "
+            "remove the wire, or remove the wire if the render doesn't need their output."
+        )
+    network = hou.node("/out").createNode("lopnet" if is_lop else "subnet", "ods_husk_export")
+    try:
+        (copy,) = hou.copyNodesTo([rop], network)
+        if inputs:
+            # copyNodesTo doesn't copy the input wire, and a LOP ROP without a LOP Path
+            # renders its input. Feed the copy the same stage through a Fetch LOP.
+            fetch = network.createNode("fetch", "input_stage")
+            fetch.parm("loppath").set(inputs[0].path())
+            copy.setInput(0, fetch)
+        take_parms = _ods_take_overridden_parms(rop, render_take)
+        _ods_bake_multiparm_counts(copy, rop)
+        for parm in copy.parms():
+            src_parm = rop.parm(parm.name())
+            if src_parm is not None:
+                _ods_bake_parm(parm, src_parm, read_at_render=src_parm.tuple().name() in take_parms)
+    except BaseException:
+        network.destroy()
+        raise
+    return network, copy
+
+
+def _ods_set_export_parms(
+    copy: hou.Node,
+    export_dir: str,
+    export_usd: str,
+    frame_range: Optional[tuple[int, int, int]],
+) -> None:
+    """Set the parms on the export copy for a clean, deterministic, render-free export."""
+
+    def _set(name, value):
+        # Not every parm exists on every usdrender variant. Drop the copy's expression first
+        # (a reader expression from the bake, or a copied reference) so set() can't follow
+        # it into the artist's node.
+        parm = copy.parm(name)
+        if parm is None:
+            return False
+        if parm.isLocked():
+            parm.lock(False)
+        parm.deleteAllKeyframes()
+        parm.set(value)
+        return True
+
+    if _set("savetodirectory_directory", export_dir):
+        _set("enableoutputprocessor_savetodirectory", 1)
+    else:
+        # Older/alternate ROPs with no savetodirectory: steer lopoutput directly.
+        _set("lopoutput", export_usd)
+    _set("husk_debug", 0)
+    # "Render All Frames With a Single Process": with it off, the ROP exports and
+    # renders one frame at a time, so the blanked render command below fails after
+    # the FIRST frame and frames 2..N are never exported (every task would then
+    # render frame 1). With it on, the ROP writes the whole frame range into one
+    # USD file before it tries to launch the render command.
+    _set("allframesatonce", 1)
+    trange = copy.parm("trange")
+    if frame_range is not None and trange is not None and trange.evalAsString() == "stage":
+        # "From Stage" ignores explicit frame ranges and fails when the stage has no
+        # authored time codes. Switch to ordinary frame-range mode (1) for the export,
+        # matching the stock Hython adaptor (houdini_handler.py).
+        _set("trange", 1)
+    # Blank the husk render command so the render stage CANNOT launch husk. The
+    # usdrender ROP still writes its thin, self-contained __render__.usd during the
+    # export pre-pass (references on-share assets, ~KB, no in-memory anon layers);
+    # then the now-empty render command fails to launch and raises OperationFailed,
+    # which the export swallows. This avoids the bug where rop.render() with husk_debug=1
+    # ran a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
+    _set("rendercommand", "")
+
+
+def _ods_rop_render_scripts(rop: hou.Node) -> list[str]:
+    """Names of the ROP's pre/post-render and pre/post-frame scripts that are switched on."""
+    names = []
+    for name in ("prerender", "preframe", "postframe", "postrender"):
+        toggle, script = rop.parm("t" + name), rop.parm(name)
+        try:
+            if toggle is not None and script is not None and toggle.evalAsInt():
+                if script.evalAsString().strip():
+                    names.append(name)
+        except (hou.Error, TypeError):
+            continue
+    return names
+
+
+def _ods_hou_error_text(exc: BaseException) -> str:
+    """The text of a hou error. ``instanceMessage()`` holds the node and script errors."""
+    try:
+        text = exc.instanceMessage()  # type: ignore[attr-defined]
+    except Exception:
+        text = ""
+    return (text or str(exc)).strip()
+
+
 def _ods_export_render_usd(
     rop_path: str, frame_range: Optional[tuple[int, int, int]] = None
 ) -> str:
@@ -1004,10 +1297,13 @@ def _ods_export_render_usd(
     Args:
         rop_path: Houdini path to the USD Render ROP to export.
         frame_range: Optional ``(start, end, increment)`` range from the Deadline Cloud
-            ROP plan. When given and the ROP is in ``From Stage`` mode, ``trange`` is
-            temporarily switched to ``1`` (normal frame range) so
-            ``rop.render(frame_range=...)`` exports those exact frames even without
-            authored stage time codes.
+            ROP plan. When given and the ROP is in ``From Stage`` mode, the export copy's
+            ``trange`` is switched to ``1`` (normal frame range) so
+            ``render(frame_range=...)`` exports those exact frames even without authored
+            stage time codes.
+
+    The export runs on a temporary copy of the ROP (``_ods_export_rop_copy``), so it works
+    for a ROP inside a locked HDA and never changes the artist's ROP or HDA.
 
     Returns:
         The absolute path (forward slashes) of the exported ``__render__.usd``.
@@ -1035,8 +1331,8 @@ def _ods_export_render_usd(
     # off-share. Instead force a DETERMINISTIC on-share export location under $HIP (so
     # Deadline Cloud maps X:\ -> /mnt/projects) and put the ROP in husk_debug mode so
     # render() EXPORTS the thin USD and prints the husk command WITHOUT actually
-    # rendering. All touched parms are restored afterwards so the artist's node is
-    # left exactly as it was.
+    # rendering. These parms are set on a temporary copy of the ROP, so the artist's
+    # node is never changed.
     if not hip:
         raise RuntimeError(
             "husk render path: $HIP is not set; cannot pick a mappable export "
@@ -1054,104 +1350,42 @@ def _ods_export_render_usd(
     export_usd = export_dir + "/__render__.usd"
     os.makedirs(export_dir, exist_ok=True)
 
-    # Parms we flip for a clean, deterministic, render-free export. Not every parm
-    # exists on every usdrender variant, so each is guarded.
-    savedir = rop.parm("savetodirectory_directory")
-    savedir_enable = rop.parm("enableoutputprocessor_savetodirectory")
-    husk_debug = rop.parm("husk_debug")
-    rendercommand = rop.parm("rendercommand")
-    allframesatonce = rop.parm("allframesatonce")
-    trange = rop.parm("trange")
-    lopoutput_parm = lopoutput
-
-    def _remember(parm):
-        # Remember both the raw value (preserves expressions on string parms) and the
-        # evaluated value (for toggles/ints whose rawValue() is "on"/"off" and cannot
-        # be passed back to set()). Restore tries raw first, then the numeric eval.
-        if parm is None:
-            return None
-        try:
-            raw = parm.rawValue()
-        except Exception:
-            raw = None
-        try:
-            ev = parm.eval()
-        except Exception:
-            ev = None
-        return (parm, raw, ev)
-
-    def _restore(entry):
-        if entry is None:
-            return
-        parm, raw, ev = entry
-        try:
-            parm.set(raw)
-            return
-        except Exception:
-            pass
-        try:
-            parm.set(ev)
-        except Exception:
-            pass
-
-    saved = []  # list of (parm, raw, eval) remembered BEFORE mutation
-    try:
-        if savedir is not None:
-            saved.append(_remember(savedir))
-            savedir.set(export_dir)
-            if savedir_enable is not None:
-                saved.append(_remember(savedir_enable))
-                savedir_enable.set(1)
-        else:
-            # Older/alternate ROPs with no savetodirectory: steer lopoutput directly.
-            saved.append(_remember(lopoutput_parm))
-            lopoutput_parm.set(export_usd)
-        if husk_debug is not None:
-            saved.append(_remember(husk_debug))
-            husk_debug.set(0)
-        # "Render All Frames With a Single Process": with it off, the ROP exports and
-        # renders one frame at a time, so the blanked render command below fails after
-        # the FIRST frame and frames 2..N are never exported (every task would then
-        # render frame 1). With it on, the ROP writes the whole frame range into one
-        # USD file before it tries to launch the render command.
-        if allframesatonce is not None:
-            saved.append(_remember(allframesatonce))
-            allframesatonce.set(1)
-        # Blank the husk render command so the render stage CANNOT launch husk. The
-        # usdrender ROP still writes its thin, self-contained __render__.usd during the
-        # export pre-pass (references on-share assets, ~KB, no in-memory anon layers);
-        # then the now-empty render command fails to launch and raises OperationFailed,
-        # which we swallow. This avoids the bug where rop.render() with husk_debug=1 ran
-        # a FULL local husk render on the submitting workstation (CPU pegged, GUI hung).
-        if frame_range is not None and trange is not None and trange.evalAsString() == "stage":
-            # "From Stage" ignores explicit frame ranges and fails when the stage has no
-            # authored time codes. Temporarily switch to ordinary frame-range mode (1)
-            # while exporting, matching the stock Hython adaptor (houdini_handler.py).
-            saved.append(_remember(trange))
+    render_error = None
+    artist_take = hou.takes.currentTake()
+    render_take = _ods_render_take(rop, artist_take)
+    # Parm changes made while a take other than Main is current go into that take, and a
+    # render with another take doesn't see them (the copy would run its own husk command).
+    # So when the ROP renders with another take than the artist's, the copy is set up in
+    # Main, where its values hold in every take. Otherwise it's set up in the artist's take:
+    # switching takes recooks the nodes the take changes and the viewport, and restarts a
+    # running IPR. The copy's entries in a take go away with the network.
+    if render_take is None or render_take == artist_take:
+        setup_take = artist_take
+    else:
+        setup_take = hou.takes.rootTake()
+    # The temporary network stays out of the artist's undo history.
+    with hou.undos.disabler():
+        with _ods_current_take(setup_take):
+            network, copy = _ods_export_rop_copy(rop, render_take)
             try:
-                trange.set(1)
-            except hou.PermissionError as exc:
-                raise NonValidInputError(
-                    f"USD Render ROP {rop_path} uses Render Frame Range From Stage, and its "
-                    "'trange' parameter is locked so the husk submitter cannot switch it to "
-                    "export the Deadline Cloud ROP's frame range. Unlock 'trange' or switch "
-                    "the USD Render ROP to Render Frame Range."
-                ) from exc
-        if rendercommand is not None:
-            saved.append(_remember(rendercommand))
-            rendercommand.set("")
+                copy_path = copy.path()
+                _ods_set_export_parms(copy, export_dir, export_usd, frame_range)
+            except BaseException:
+                network.destroy()
+                raise
         try:
             if frame_range is not None:
-                rop.render(frame_range=frame_range, verbose=False)
+                copy.render(frame_range=frame_range, verbose=False)
             else:
-                rop.render(verbose=False)
-        except hou.OperationFailed:
-            # Expected when rendercommand was blanked: the USD export already ran; only
-            # the (empty) husk launch failed. Verified below by checking the file exists.
-            pass
-    finally:
-        for entry in saved:
-            _restore(entry)
+                copy.render(verbose=False)
+        except hou.OperationFailed as exc:
+            # Expected when rendercommand was blanked: the USD export already ran; only the
+            # (empty) husk launch failed. Verified below by checking the file exists. A
+            # failed cook or pre-render script raises the same error type, so keep the text
+            # for the error below.
+            render_error = exc
+        finally:
+            network.destroy()
 
     usd_path = None
     if os.path.isfile(export_usd):
@@ -1178,12 +1412,29 @@ def _ods_export_render_usd(
             if os.path.isfile(cand):
                 usd_path = cand.replace("\\", "/")
                 break
+        if usd_path is not None and render_error is not None:
+            # The file found may be an older export. Show why this export wrote nothing.
+            print(
+                f"ODS: the husk export of {rop_path} wrote no USD to {export_usd}; using "
+                f"{usd_path}, which may be from an earlier export. Houdini reported while "
+                f"exporting:\n{_ods_hou_error_text(render_error)}"
+            )
 
     if usd_path is None:
-        raise RuntimeError(
+        message = (
             f"husk render path: exported USD not found for {rop_path}. Expected "
             f"{export_usd!r} after a husk_debug export."
         )
+        if render_error is not None:
+            message += f"\nHoudini reported while exporting:\n{_ods_hou_error_text(render_error)}"
+        scripts = _ods_rop_render_scripts(rop)
+        if scripts:
+            message += (
+                f"\nThe ROP's {', '.join(scripts)} script(s) run on a temporary copy "
+                f"({copy_path}) whose parent is the export network, so a script that reads "
+                "its parent's parms or uses relative node paths fails there."
+            )
+        raise RuntimeError(message)
 
     return usd_path
 
@@ -2252,8 +2503,9 @@ def _run_pre_submission_checks(
     long-lived panel), rather than only by the ROP button.
 
     The checks prompt the user to unlock HDAs around render ROPs that aren't in the HDA's
-    Editable Nodes, refresh the parsed file references when the hip file is missing from them,
-    and save unsaved scene changes before the job bundle is built and uploaded. Each prompt is skipped when the corresponding
+    Editable Nodes (hython mode only), refresh the parsed file references when the hip file is
+    missing from them, and save unsaved scene changes before the job bundle is built and
+    uploaded. Each prompt is skipped when the corresponding
     ``auto_unlock_rops`` / ``auto_parse_hip`` / ``auto_save_hip`` toggle is enabled.
 
     The ``auto_*`` keyword arguments carry the user's *current* choices from the dialog's Scene
@@ -2288,17 +2540,23 @@ def _run_pre_submission_checks(
             "The AWS Deadline Cloud render node (ROP) must have an input ROP specified to submit a job"
         )
 
+    if use_husk is None:
+        use_husk = _ods_use_husk(node)
+
     # Check for ROPs inside locked HDAs. The submission changes parms on the ROP (the frame
     # range on the farm), which the lock blocks unless the ROP is in the HDA's Editable Nodes.
+    # Husk mode skips this: the USD export runs on a temporary copy of the ROP, and the farm
+    # never opens the .hip.
     locked_rops = []
-    for n in all_inputs:
+    if not use_husk:
+        for n in all_inputs:
 
-        # Check for and follow any fetch nodes
-        n = _follow_fetch_nodes(n)
+            # Check for and follow any fetch nodes
+            n = _follow_fetch_nodes(n)
 
-        node_path = n.path()
-        if _is_node_locked(node_path) and not n.isEditableInsideLockedHDA():
-            locked_rops.append(node_path)
+            node_path = n.path()
+            if _is_node_locked(node_path) and not n.isEditableInsideLockedHDA():
+                locked_rops.append(node_path)
 
     if locked_rops:
         auto_unlock = _toggle(auto_unlock_rops, "auto_unlock_rops")
@@ -2337,8 +2595,6 @@ def _run_pre_submission_checks(
                 _unlock_node(n)
             hou.hipFile.save()
 
-    if use_husk is None:
-        use_husk = _ods_use_husk(node)
     if not use_husk:
         asset_references = _get_evaluated_asset_references(node, use_husk=False)
         hip_file = _get_hip_file()

@@ -25,6 +25,7 @@ setattr(this_module, "Parm", Mock(name=module_name + ".Parm"))
 setattr(this_module, "RopNode", type("RopNode", (), {}))
 setattr(this_module, "ParmTemplate", Mock(name=module_name + ".ParmTemplate"))
 setattr(this_module, "StringParmTemplate", Mock(name=module_name + ".StringParmTemplate"))
+setattr(this_module, "Take", Mock(name=module_name + ".Take"))
 setattr(this_module, "ToggleParmTemplate", Mock(name=module_name + ".ToggleParmTemplate"))
 setattr(
     this_module, "applicationVersionString", Mock(name=module_name + ".applicationVersionString")
@@ -42,3 +43,5 @@ setattr(this_module, "renderMethod", Mock(name=module_name + ".renderMethod"))
 setattr(this_module, "severityType", Mock(name=module_name + ".severityType"))
 setattr(this_module, "stringParmType", Mock(name=module_name + ".stringParmType"))
 setattr(this_module, "ui", Mock(name=module_name + ".ui"))
+# MagicMock so `with hou.undos.disabler():` works.
+setattr(this_module, "undos", MagicMock(name=module_name + ".undos"))
